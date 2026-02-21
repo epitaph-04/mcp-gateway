@@ -1,0 +1,51 @@
+server:
+  host: 0.0.0.0
+  port: 8051
+  mcp_path: /mcp
+  health_path: /health
+  metrics_path: /metrics
+oauth_server:
+  enabled: true
+  issuer: null
+  upstream:
+    discovery_url: https://login.apps.nielsen.com/oauth2/aus31vybzdtuWsic7357/.well-known/openid-configuration
+    client_id: 0oa1s25vsj3snsLaY358
+    client_secret: eCdI2SMXGDC8ksXwVz5BI7DCaamrdhW6aCK8de4475AFGtjKO3YuL6PIhG1GUJ_n
+    scopes:
+    - openid
+    - profile
+    - email
+    - offline_access
+    jwks_refresh_interval_secs: 3600
+    audience: api://default
+    redirect_uri: http://localhost:8051/auth/callback
+  scopes_supported:
+  - mcp:read
+  - mcp:write
+  auth_code_ttl_secs: 120
+  cleanup_interval_secs: 300
+backends:
+- name: cf-mcp
+  transport:
+    type: http
+    url: http://localhost:8080/mcp
+  health_check_interval_secs: 30
+  circuit_breaker:
+    failure_threshold: 5
+    recovery_timeout_secs: 30
+rate_limit:
+  per_client:
+    requests_per_second: 10
+    burst_size: 20
+  per_backend:
+    requests_per_second: 50
+    burst_size: 100
+cache:
+  tool_list_ttl_secs: 300
+  resource_list_ttl_secs: 300
+  prompt_list_ttl_secs: 300
+logging:
+  level: info
+  format: json
+dashboard:
+  enabled: true
