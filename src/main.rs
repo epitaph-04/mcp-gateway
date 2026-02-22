@@ -91,7 +91,8 @@ async fn main() -> anyhow::Result<()> {
     ));
 
     // Set up audit buffer for dashboard
-    let audit_buffer = Arc::new(AuditBuffer::default());
+    let (audit_buffer_inner, audit_notify_tx) = AuditBuffer::new(1000);
+    let audit_buffer = Arc::new(audit_buffer_inner);
 
     // Determine auth mode
     let oauth_enabled = config
@@ -176,6 +177,7 @@ async fn main() -> anyhow::Result<()> {
             audit_buffer: Arc::clone(&audit_buffer),
             start_time,
             config_path: cli.config.clone(),
+            notify_tx: audit_notify_tx.clone(),
         };
         Some(dashboard::router(dashboard_state))
     } else {

@@ -10,7 +10,12 @@ use axum::extract::{Path as AxumPath, State};
 use axum::response::Html;
 use axum::routing::{delete, get, post, put};
 use axum::Router;
+use axum::http::header;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use futures::stream::{self, Stream};
 use serde::Deserialize;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 use crate::backend::BackendManager;
 use crate::config::{
@@ -29,6 +34,8 @@ pub struct DashboardState {
     pub audit_buffer: Arc<AuditBuffer>,
     pub start_time: Instant,
     pub config_path: String,
+    /// Broadcast channel: any sender fires to wake all SSE clients.
+    pub notify_tx: broadcast::Sender<()>,
 }
 
 /// Request body for adding or updating a backend.
@@ -93,6 +100,9 @@ impl BackendRequest {
 pub fn router(state: DashboardState) -> Router {
     Router::new()
         .route("/dashboard", get(dashboard_handler))
+        .route("/dashboard.css", get(dashboard_css))
+        .route("/dashboard.js", get(dashboard_js))
+        .route("/api/stream", get(api_stream))
         .route("/api/status", get(api_status))
         .route("/api/audit", get(api_audit))
         .route("/api/backends", get(api_backends))
@@ -100,6 +110,70 @@ pub fn router(state: DashboardState) -> Router {
         .route("/api/backends/{name}", put(api_update_backend))
         .route("/api/backends/{name}", delete(api_delete_backend))
         .with_state(state)
+}
+
+/// Serve the embedded dashboard stylesheet.
+async fn dashboard_css() -> impl axum::response::IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("dashboard.css"),
+    )
+}
+
+/// Serve the embedded dashboard script.
+async fn dashboard_js() -> impl axum::response::IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        include_str!("dashboard.js"),
+    )
+}
+
+/// SSE endpoint: pushes a full status snapshot to the browser whenever
+/// something changes (backend CRUD, audit event) or every 15 s as a heartbeat.
+async fn api_stream(
+    State(state): State<DashboardState>,
+) -> Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>> {
+    let rx = state.notify_tx.subscribe();
+    let cancel = CancellationToken::new();
+    let cancel_clone = cancel.clone();
+
+    let s = stream::unfold(
+        (state, rx, cancel_clone),
+        |(state, mut rx, cancel)| async move {
+            // Wait for a notification, a 15-second heartbeat, or cancellation.
+            let triggered = tokio::select! {
+                _ = rx.recv() => true,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => true,
+                _ = cancel.cancelled() => return None,
+            };
+
+            if !triggered {
+                return None;
+            }
+
+            let backends = state.backend_manager.backend_statuses().await;
+            let metrics = state.metrics.snapshot();
+            let audit_events = state.audit_buffer.recent(100);
+            let uptime_secs = state.start_time.elapsed().as_secs();
+
+            let data = serde_json::json!({
+                "total_backends": state.backend_manager.backend_count(),
+                "healthy_backends": state.backend_manager.healthy_count().await,
+                "metrics": metrics,
+                "backends": backends,
+                "uptime_secs": uptime_secs,
+                "audit": { "events": audit_events },
+            });
+
+            let event = Event::default()
+                .event("update")
+                .data(data.to_string());
+
+            Some((Ok(event), (state, rx, cancel)))
+        },
+    );
+
+    Sse::new(s).keep_alive(KeepAlive::default())
 }
 
 /// SSR-rendered HTML dashboard page.
@@ -182,6 +256,8 @@ async fn api_add_backend(
         )
     })?;
 
+    let _ = state.notify_tx.send(());
+
     Ok(axum::response::Json(serde_json::json!({
         "status": "ok",
         "message": format!("Backend '{}' added", name),
@@ -216,6 +292,8 @@ async fn api_update_backend(
         )
     })?;
 
+    let _ = state.notify_tx.send(());
+
     Ok(axum::response::Json(serde_json::json!({
         "status": "ok",
         "message": format!("Backend '{}' updated", name),
@@ -244,6 +322,8 @@ async fn api_delete_backend(
             axum::Json(serde_json::json!({ "error": format!("Backend removed but config save failed: {}", e) })),
         )
     })?;
+
+    let _ = state.notify_tx.send(());
 
     Ok(axum::response::Json(serde_json::json!({
         "status": "ok",
