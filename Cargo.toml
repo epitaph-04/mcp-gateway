@@ -22,7 +22,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 # HTTP / Web
 axum = { version = "0.8", features = ["tokio"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "fs"] }
 http = "1"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
 
@@ -44,9 +44,15 @@ governor = "0.8"
 # Metrics
 prometheus = "0.13"
 
-# Logging
+# Logging & Tracing
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "registry"] }
+
+# OpenTelemetry distributed tracing
+opentelemetry = { version = "0.28", features = ["trace"], optional = true }
+opentelemetry_sdk = { version = "0.28", features = ["rt-tokio"], optional = true }
+opentelemetry-otlp = { version = "0.28", features = ["grpc-tonic"], optional = true }
+tracing-opentelemetry = { version = "0.29", optional = true }
 
 # CLI
 clap = { version = "4", features = ["derive"] }
@@ -59,11 +65,27 @@ arc-swap = "1"
 thiserror = "2"
 anyhow = "1"
 
-# Dashboard (SSR)
-leptos = { version = "0.8", features = ["ssr"] }
+# Semantic tool discovery
+fastembed = "5"
+
+# Schema validation
+jsonschema = "0.28"
+
+# TLS
+axum-server = { version = "0.7", features = ["tls-rustls"], optional = true }
+rustls = { version = "0.23", optional = true }
+rustls-pemfile = { version = "2", optional = true }
+
+# File watching (hot config reload)
+notify = "7"
 
 # Utilities
 chrono = { version = "0.4", features = ["serde"] }
 futures = "0.3"
 async-trait = "0.1"
 urlencoding = "2"
+
+[features]
+default = []
+otlp = ["opentelemetry", "opentelemetry_sdk", "opentelemetry-otlp", "tracing-opentelemetry"]
+tls = ["axum-server", "rustls", "rustls-pemfile"]

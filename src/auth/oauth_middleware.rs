@@ -8,10 +8,18 @@ use axum::response::{IntoResponse, Response};
 
 use super::AuthenticatedUser;
 use super::oauth_server::OAuthServer;
+use super::revocation::TokenBlacklist;
+
+/// Shared state for the auth middleware layer.
+#[derive(Clone)]
+pub struct AuthState {
+    pub oauth_server: Arc<OAuthServer>,
+    pub token_blacklist: Arc<TokenBlacklist>,
+}
 
 /// Bearer token validation middleware for the OAuth proxy server.
 pub async fn oauth_bearer_middleware(
-    State(server): State<Arc<OAuthServer>>,
+    State(state): State<AuthState>,
     mut request: Request,
     next: Next,
 ) -> Response {
@@ -25,23 +33,30 @@ pub async fn oauth_bearer_middleware(
     let token = match token {
         Some(t) => t,
         None => {
-            return unauthorized_response(&server.issuer);
+            return unauthorized_response(&state.oauth_server.issuer);
         }
     };
 
-    match server.validate_jwt(&token) {
+    // Check token blacklist before JWT validation
+    if state.token_blacklist.is_revoked(None, &token) {
+        tracing::warn!("Revoked token used");
+        return unauthorized_response(&state.oauth_server.issuer);
+    }
+
+    match state.oauth_server.validate_jwt(&token) {
         Ok((subject, email, scopes)) => {
             request.extensions_mut().insert(AuthenticatedUser {
                 subject,
                 email,
                 scopes,
+                roles: Vec::new(),
                 token: Some(token),
             });
             next.run(request).await
         }
         Err(e) => {
             tracing::warn!(error = %e, "OAuth JWT validation failed");
-            unauthorized_response(&server.issuer)
+            unauthorized_response(&state.oauth_server.issuer)
         }
     }
 }

@@ -1,30 +1,27 @@
-pub mod audit_buffer;
-pub mod components;
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::{Path as AxumPath, State};
-use axum::response::Html;
+use axum::response::IntoResponse;
 use axum::routing::{delete, get, post, put};
 use axum::Router;
-use axum::http::header;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::stream::{self, Stream};
 use serde::Deserialize;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, RwLock};
 use tokio_util::sync::CancellationToken;
+use tower_http::services::ServeDir;
 
+use crate::auth::revocation::TokenBlacklist;
 use crate::backend::BackendManager;
 use crate::config::{
-    BackendConfig, CircuitBreakerConfig, GatewayConfig, TransportConfig,
+    BackendConfig, CircuitBreakerConfig, GatewayConfig, RouteConfig, TransportConfig,
 };
 use crate::gateway::GatewayMetrics;
 
-use self::audit_buffer::AuditBuffer;
-use self::components::{render_dashboard, DashboardProps};
+use crate::middleware::audit_buffer::AuditBuffer;
 
 /// Shared state for dashboard handlers.
 #[derive(Clone)]
@@ -36,6 +33,25 @@ pub struct DashboardState {
     pub config_path: String,
     /// Broadcast channel: any sender fires to wake all SSE clients.
     pub notify_tx: broadcast::Sender<()>,
+    /// Virtual routes (mutable for dashboard CRUD).
+    pub routes: Arc<RwLock<Vec<RouteConfig>>>,
+    /// Tracks whether routes have been modified since startup (requires restart).
+    pub routes_dirty: Arc<std::sync::atomic::AtomicBool>,
+    /// Cancellation token to trigger graceful shutdown (for restart).
+    pub cancel: CancellationToken,
+    /// Set to true when a restart (not just shutdown) is requested.
+    pub restart_requested: Arc<std::sync::atomic::AtomicBool>,
+    /// Token blacklist for revocation.
+    pub token_blacklist: Arc<TokenBlacklist>,
+}
+
+/// Request body for adding a route.
+#[derive(Debug, Deserialize)]
+pub struct RouteRequest {
+    pub path: String,
+    pub backends: Vec<String>,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 /// Request body for adding or updating a backend.
@@ -92,16 +108,22 @@ impl BackendRequest {
             transport,
             health_check_interval_secs: self.health_check_interval_secs,
             circuit_breaker,
+            timeout_secs: 30,
+            retry: crate::config::RetryConfig::default(),
         }
     }
 }
 
 /// Build the dashboard router with all routes.
-pub fn router(state: DashboardState) -> Router {
+/// `static_dir` is the path to the built SolidJS dashboard assets (dashboard-ui/dist).
+pub fn router(state: DashboardState, static_dir: &str) -> Router {
+    let index_path = format!("{}/index.html", static_dir);
+
     Router::new()
-        .route("/dashboard", get(dashboard_handler))
-        .route("/dashboard.css", get(dashboard_css))
-        .route("/dashboard.js", get(dashboard_js))
+        .route("/dashboard", get({
+            let path = index_path.clone();
+            move || serve_index(path.clone())
+        }))
         .route("/api/stream", get(api_stream))
         .route("/api/status", get(api_status))
         .route("/api/audit", get(api_audit))
@@ -109,23 +131,23 @@ pub fn router(state: DashboardState) -> Router {
         .route("/api/backends", post(api_add_backend))
         .route("/api/backends/{name}", put(api_update_backend))
         .route("/api/backends/{name}", delete(api_delete_backend))
+        .route("/api/routes", get(api_routes))
+        .route("/api/routes", post(api_add_route))
+        .route("/api/routes/{*path}", delete(api_delete_route))
+        .route("/api/restart", post(api_restart))
+        .route("/api/tokens/revoke", post(api_revoke_token))
+        .fallback_service(ServeDir::new(static_dir))
         .with_state(state)
 }
 
-/// Serve the embedded dashboard stylesheet.
-async fn dashboard_css() -> impl axum::response::IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        include_str!("dashboard.css"),
-    )
-}
-
-/// Serve the embedded dashboard script.
-async fn dashboard_js() -> impl axum::response::IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
-        include_str!("dashboard.js"),
-    )
+async fn serve_index(path: String) -> impl axum::response::IntoResponse {
+    match tokio::fs::read_to_string(&path).await {
+        Ok(html) => axum::response::Html(html).into_response(),
+        Err(_) => (
+            axum::http::StatusCode::NOT_FOUND,
+            "Dashboard not found. Run 'bun run build' in dashboard-ui/",
+        ).into_response(),
+    }
 }
 
 /// SSE endpoint: pushes a full status snapshot to the browser whenever
@@ -134,11 +156,10 @@ async fn api_stream(
     State(state): State<DashboardState>,
 ) -> Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>> {
     let rx = state.notify_tx.subscribe();
-    let cancel = CancellationToken::new();
-    let cancel_clone = cancel.clone();
+    let cancel = state.cancel.clone();
 
     let s = stream::unfold(
-        (state, rx, cancel_clone),
+        (state, rx, cancel),
         |(state, mut rx, cancel)| async move {
             // Wait for a notification, a 15-second heartbeat, or cancellation.
             let triggered = tokio::select! {
@@ -156,11 +177,20 @@ async fn api_stream(
             let audit_events = state.audit_buffer.recent(100);
             let uptime_secs = state.start_time.elapsed().as_secs();
 
+            let routes_data = state.routes.read().await;
+            let routes: Vec<serde_json::Value> = routes_data.iter().map(|r| {
+                serde_json::json!({ "path": r.path, "backends": r.backends, "description": r.description })
+            }).collect();
+            let routes_dirty = state.routes_dirty.load(std::sync::atomic::Ordering::Relaxed);
+            drop(routes_data);
+
             let data = serde_json::json!({
                 "total_backends": state.backend_manager.backend_count(),
                 "healthy_backends": state.backend_manager.healthy_count().await,
                 "metrics": metrics,
                 "backends": backends,
+                "routes": routes,
+                "routes_dirty": routes_dirty,
                 "uptime_secs": uptime_secs,
                 "audit": { "events": audit_events },
             });
@@ -176,23 +206,6 @@ async fn api_stream(
     Sse::new(s).keep_alive(KeepAlive::default())
 }
 
-/// SSR-rendered HTML dashboard page.
-async fn dashboard_handler(State(state): State<DashboardState>) -> Html<String> {
-    let backends = state.backend_manager.backend_statuses().await;
-    let metrics = state.metrics.snapshot();
-    let audit_events = state.audit_buffer.recent(100);
-    let uptime_secs = state.start_time.elapsed().as_secs();
-
-    let props = DashboardProps {
-        backends,
-        metrics,
-        audit_events,
-        uptime_secs,
-    };
-
-    Html(render_dashboard(&props))
-}
-
 /// JSON API: full gateway status snapshot.
 async fn api_status(
     State(state): State<DashboardState>,
@@ -201,12 +214,23 @@ async fn api_status(
     let metrics = state.metrics.snapshot();
     let uptime_secs = state.start_time.elapsed().as_secs();
 
+    let routes_data = state.routes.read().await;
+    let routes: Vec<serde_json::Value> = routes_data.iter().map(|r| {
+        serde_json::json!({ "path": r.path, "backends": r.backends, "description": r.description })
+    }).collect();
+    let routes_dirty = state.routes_dirty.load(std::sync::atomic::Ordering::Relaxed);
+
+    let audit_events = state.audit_buffer.recent(100);
+
     axum::response::Json(serde_json::json!({
         "total_backends": state.backend_manager.backend_count(),
         "healthy_backends": state.backend_manager.healthy_count().await,
         "metrics": metrics,
         "backends": backends,
+        "routes": routes,
+        "routes_dirty": routes_dirty,
         "uptime_secs": uptime_secs,
+        "audit": { "events": audit_events },
     }))
 }
 
@@ -249,7 +273,7 @@ async fn api_add_backend(
             )
         })?;
 
-    persist_config(&state).map_err(|e| {
+    persist_config(&state).await.map_err(|e| {
         (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(serde_json::json!({ "error": format!("Backend added but config save failed: {}", e) })),
@@ -285,7 +309,7 @@ async fn api_update_backend(
             )
         })?;
 
-    persist_config(&state).map_err(|e| {
+    persist_config(&state).await.map_err(|e| {
         (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(serde_json::json!({ "error": format!("Backend updated but config save failed: {}", e) })),
@@ -316,7 +340,7 @@ async fn api_delete_backend(
             )
         })?;
 
-    persist_config(&state).map_err(|e| {
+    persist_config(&state).await.map_err(|e| {
         (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(serde_json::json!({ "error": format!("Backend removed but config save failed: {}", e) })),
@@ -331,11 +355,145 @@ async fn api_delete_backend(
     })))
 }
 
-/// Persist the current backend configurations to the config YAML file.
-fn persist_config(state: &DashboardState) -> anyhow::Result<()> {
+/// JSON API: virtual routes configuration.
+async fn api_routes(
+    State(state): State<DashboardState>,
+) -> axum::response::Json<serde_json::Value> {
+    let routes_data = state.routes.read().await;
+    let routes: Vec<serde_json::Value> = routes_data.iter().map(|r| {
+        serde_json::json!({ "path": r.path, "backends": r.backends, "description": r.description })
+    }).collect();
+    let routes_dirty = state.routes_dirty.load(std::sync::atomic::Ordering::Relaxed);
+    axum::response::Json(serde_json::json!({ "routes": routes, "routes_dirty": routes_dirty }))
+}
+
+/// POST /api/routes — add a new virtual route.
+async fn api_add_route(
+    State(state): State<DashboardState>,
+    axum::Json(request): axum::Json<RouteRequest>,
+) -> axum::response::Result<axum::response::Json<serde_json::Value>> {
+    if request.path.is_empty() || !request.path.starts_with('/') {
+        return Err((axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "Path must start with '/'" }))).into());
+    }
+    if request.backends.is_empty() {
+        return Err((axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "At least one backend is required" }))).into());
+    }
+
+    let route = RouteConfig {
+        path: request.path.clone(),
+        backends: request.backends,
+        description: request.description,
+    };
+
+    {
+        let mut routes = state.routes.write().await;
+        if routes.iter().any(|r| r.path == route.path) {
+            return Err((axum::http::StatusCode::CONFLICT,
+                axum::Json(serde_json::json!({ "error": format!("Route '{}' already exists", route.path) }))).into());
+        }
+        routes.push(route);
+    }
+
+    state.routes_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    persist_config(&state).await.map_err(|e| {
+        (axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("Route added but config save failed: {}", e) })))
+    })?;
+
+    let _ = state.notify_tx.send(());
+
+    Ok(axum::response::Json(serde_json::json!({
+        "status": "ok",
+        "message": format!("Route '{}' added (restart required to activate)", request.path),
+    })))
+}
+
+/// DELETE /api/routes/:path — remove a virtual route.
+async fn api_delete_route(
+    State(state): State<DashboardState>,
+    AxumPath(path): AxumPath<String>,
+) -> axum::response::Result<axum::response::Json<serde_json::Value>> {
+    let route_path = format!("/{}", path);
+    {
+        let mut routes = state.routes.write().await;
+        let before = routes.len();
+        routes.retain(|r| r.path != route_path);
+        if routes.len() == before {
+            return Err((axum::http::StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({ "error": format!("Route '{}' not found", route_path) }))).into());
+        }
+    }
+
+    state.routes_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    persist_config(&state).await.map_err(|e| {
+        (axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("Route removed but config save failed: {}", e) })))
+    })?;
+
+    let _ = state.notify_tx.send(());
+
+    Ok(axum::response::Json(serde_json::json!({
+        "status": "ok",
+        "message": format!("Route '{}' removed (restart required to deactivate)", route_path),
+    })))
+}
+
+/// POST /api/restart — gracefully restart the gateway.
+async fn api_restart(
+    State(state): State<DashboardState>,
+) -> axum::response::Json<serde_json::Value> {
+    tracing::info!("Restart requested via dashboard");
+    state.restart_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let cancel = state.cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        cancel.cancel();
+    });
+
+    axum::response::Json(serde_json::json!({
+        "status": "ok",
+        "message": "Gateway is restarting...",
+    }))
+}
+
+/// POST /api/tokens/revoke — revoke a token.
+async fn api_revoke_token(
+    State(state): State<DashboardState>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> axum::response::Json<serde_json::Value> {
+    let token_id = body
+        .get("token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    if token_id.is_empty() {
+        return axum::response::Json(serde_json::json!({
+            "status": "error",
+            "message": "Missing 'token' field",
+        }));
+    }
+
+    state.token_blacklist.revoke_by_token(token_id);
+    tracing::info!("Token revoked via dashboard API");
+
+    axum::response::Json(serde_json::json!({
+        "status": "ok",
+        "message": "Token revoked",
+        "blacklist_size": state.token_blacklist.len(),
+    }))
+}
+
+/// Persist the current backend and route configurations to the config YAML file.
+async fn persist_config(state: &DashboardState) -> anyhow::Result<()> {
     let path = Path::new(&state.config_path);
     let mut config: GatewayConfig = crate::config::load_config(path)?;
     config.backends = state.backend_manager.get_configs();
+    config.routes = state.routes.read().await.clone();
     crate::config::save_config(path, &config)?;
     Ok(())
 }

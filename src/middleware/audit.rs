@@ -1,5 +1,5 @@
 use crate::auth::AuthenticatedUser;
-use crate::dashboard::audit_buffer::{AuditBuffer, AuditEvent};
+use crate::middleware::audit_buffer::{AuditBuffer, AuditEvent};
 
 /// Log a tool call for audit purposes.
 pub fn audit_tool_call(

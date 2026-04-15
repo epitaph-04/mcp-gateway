@@ -1,10 +1,13 @@
 mod auth;
 mod backend;
 mod config;
+mod config_watcher;
 mod dashboard;
+mod discovery;
 mod error;
 mod gateway;
 mod middleware;
+mod tenant;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -22,10 +25,10 @@ use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::auth::oauth_handlers;
-use crate::auth::oauth_middleware::oauth_bearer_middleware;
+use crate::auth::oauth_middleware::{oauth_bearer_middleware, AuthState};
 use crate::auth::oauth_server::OAuthServer;
 use crate::backend::BackendManager;
-use crate::dashboard::audit_buffer::AuditBuffer;
+use crate::middleware::audit_buffer::AuditBuffer;
 use crate::dashboard::DashboardState;
 use crate::gateway::{GatewayHandler, GatewayMetrics};
 use crate::middleware::cache::CacheLayer;
@@ -46,8 +49,8 @@ async fn main() -> anyhow::Result<()> {
     // Load configuration
     let config = config::load_config(std::path::Path::new(&cli.config))?;
 
-    // Initialize logging
-    init_logging(&config.logging);
+    // Initialize logging (with optional OpenTelemetry)
+    init_logging(&config.logging, &config.tracing);
 
     tracing::info!("Starting MCP Gateway v{}", env!("CARGO_PKG_VERSION"));
 
@@ -65,9 +68,6 @@ async fn main() -> anyhow::Result<()> {
     // Set up cache invalidation channel
     let (invalidation_tx, invalidation_rx) = tokio::sync::mpsc::channel(256);
 
-    // Start cache invalidation listener
-    backend::start_cache_invalidation_listener(invalidation_rx, Arc::clone(&cache), cancel.clone());
-
     // Set up backend manager and connect to backends
     let backend_manager = Arc::new(BackendManager::new(
         invalidation_tx,
@@ -76,13 +76,41 @@ async fn main() -> anyhow::Result<()> {
     ));
     backend_manager.connect_all(&config.backends).await?;
 
-    // Update metrics
-    metrics
-        .connected_backends
-        .set(backend_manager.backend_count() as i64);
+    // Update per-backend metrics
+    for name in backend_manager.backend_names() {
+        metrics.connected_backends.with_label_values(&[&name]).set(1);
+    }
 
     // Start health checks (also updates Prometheus metrics each cycle)
     backend_manager.start_health_checks(&config.backends);
+
+    // Set up semantic tool discovery index (if enabled).
+    // The embedding model is loaded at startup; per-user tool indexes are built
+    // lazily on the first search_tools call using each user's OAuth token.
+    let tool_index = if config.tool_discovery.enabled {
+        tracing::info!("Initializing tool discovery embedding model...");
+        match discovery::index::ToolIndex::new(&config.tool_discovery) {
+            Ok(index) => {
+                tracing::info!("Tool discovery enabled (per-user indexes built on first search)");
+                Some(Arc::new(index))
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "Failed to initialize tool discovery; continuing without it");
+                None
+            }
+        }
+    } else {
+        tracing::info!("Tool discovery disabled");
+        None
+    };
+
+    // Start cache invalidation listener (after tool_index is created so it can clear caches)
+    backend::start_cache_invalidation_listener(
+        invalidation_rx,
+        Arc::clone(&cache),
+        cancel.clone(),
+        tool_index.clone(),
+    );
 
     // Set up rate limiter
     let rate_limiter = Arc::new(GatewayRateLimiter::new(
@@ -126,13 +154,63 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("Authentication is disabled");
     }
 
-    // Create the MCP StreamableHttpService
+    // Set up per-tool authorization policy engine
+    let policy_engine = if !config.authorization.rules.is_empty() {
+        tracing::info!("Per-tool authorization policies enabled ({} rules)", config.authorization.rules.len());
+        Some(Arc::new(auth::policy::PolicyEngine::new(&config.authorization)))
+    } else {
+        None
+    };
+
+    // Set up schema validation
+    let schema_validator = if config.validation.enabled {
+        tracing::info!("Tool input schema validation enabled");
+        Some(Arc::new(middleware::validation::SchemaValidator::new()))
+    } else {
+        None
+    };
+
+    // Set up tenant registry and quota tracker
+    let (tenant_registry, quota_tracker) = if !config.tenants.is_empty() {
+        tracing::info!("Multi-tenancy enabled ({} tenants)", config.tenants.len());
+        let registry = Arc::new(tenant::TenantRegistry::new(&config.tenants));
+        let tracker = Arc::new(tenant::quota::QuotaTracker::new());
+        tenant::quota::QuotaTracker::start_reset_task(Arc::clone(&tracker), cancel.clone());
+        (Some(registry), Some(tracker))
+    } else {
+        (None, None)
+    };
+
+    // Set up token blacklist
+    let token_blacklist = Arc::new(auth::revocation::TokenBlacklist::new(
+        std::time::Duration::from_secs(86400),
+    ));
+    auth::revocation::TokenBlacklist::start_cleanup_task(
+        Arc::clone(&token_blacklist),
+        std::time::Duration::from_secs(300),
+        cancel.clone(),
+    );
+
+    // Build auth state for middleware (combines OAuth server + token blacklist)
+    let auth_state = oauth_server.as_ref().map(|srv| AuthState {
+        oauth_server: Arc::clone(srv),
+        token_blacklist: Arc::clone(&token_blacklist),
+    });
+
+    // Create the default MCP StreamableHttpService (serves all backends)
     let gateway_handler = GatewayHandler {
         backend_manager: Arc::clone(&backend_manager),
         cache: Arc::clone(&cache),
         rate_limiter: Arc::clone(&rate_limiter),
         metrics: Arc::clone(&metrics),
         audit_buffer: Arc::clone(&audit_buffer),
+        tool_index: tool_index.clone(),
+        discovery_mode: config.tool_discovery.mode.clone(),
+        route_backends: None,
+        policy_engine: policy_engine.clone(),
+        schema_validator: schema_validator.clone(),
+        tenant_registry: tenant_registry.clone(),
+        quota_tracker: quota_tracker.clone(),
     };
 
     let streamable_http_config = StreamableHttpServerConfig {
@@ -157,17 +235,71 @@ async fn main() -> anyhow::Result<()> {
     let metrics_for_health = Arc::clone(&metrics);
 
     // MCP endpoint — StreamableHttpService is a Tower Service, use nest_service
-    let mcp_router = if let Some(ref oauth_srv) = oauth_server {
+    let mcp_router = if let Some(ref auth_st) = auth_state {
         Router::new()
             .nest_service(&mcp_path, mcp_service)
             .layer(axum::middleware::from_fn_with_state(
-                Arc::clone(oauth_srv),
+                auth_st.clone(),
                 oauth_bearer_middleware,
             ))
     } else {
         // No auth
         Router::new().nest_service(&mcp_path, mcp_service)
     };
+
+    // Create per-route MCP services for virtual routes
+    let mut route_routers: Vec<Router> = Vec::new();
+    for route in &config.routes {
+        let route_handler = GatewayHandler {
+            backend_manager: Arc::clone(&backend_manager),
+            cache: Arc::clone(&cache),
+            rate_limiter: Arc::clone(&rate_limiter),
+            metrics: Arc::clone(&metrics),
+            audit_buffer: Arc::clone(&audit_buffer),
+            tool_index: tool_index.clone(),
+            discovery_mode: config.tool_discovery.mode.clone(),
+            route_backends: Some(route.backends.clone()),
+            policy_engine: policy_engine.clone(),
+            schema_validator: schema_validator.clone(),
+            tenant_registry: tenant_registry.clone(),
+            quota_tracker: quota_tracker.clone(),
+        };
+
+        let route_config = StreamableHttpServerConfig {
+            stateful_mode: false,
+            cancellation_token: cancel.clone(),
+            ..Default::default()
+        };
+
+        let route_service = StreamableHttpService::new(
+            move || Ok(route_handler.clone()),
+            LocalSessionManager::default().into(),
+            route_config,
+        );
+
+        let route_router = if let Some(ref auth_st) = auth_state {
+            Router::new()
+                .nest_service(&route.path, route_service)
+                .layer(axum::middleware::from_fn_with_state(
+                    auth_st.clone(),
+                    oauth_bearer_middleware,
+                ))
+        } else {
+            Router::new().nest_service(&route.path, route_service)
+        };
+
+        tracing::info!(
+            path = %route.path,
+            backends = ?route.backends,
+            description = ?route.description,
+            "Registered virtual route"
+        );
+
+        route_routers.push(route_router);
+    }
+
+    // Shared flag for restart-via-dashboard
+    let restart_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     // Set up dashboard routes (if enabled)
     let dashboard_router = if config.dashboard.enabled {
@@ -178,8 +310,13 @@ async fn main() -> anyhow::Result<()> {
             start_time,
             config_path: cli.config.clone(),
             notify_tx: audit_notify_tx.clone(),
+            routes: Arc::new(tokio::sync::RwLock::new(config.routes.clone())),
+            routes_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel: cancel.clone(),
+            restart_requested: Arc::clone(&restart_requested),
+            token_blacklist: Arc::clone(&token_blacklist),
         };
-        Some(dashboard::router(dashboard_state))
+        Some(dashboard::router(dashboard_state, &config.dashboard.static_dir))
     } else {
         None
     };
@@ -204,6 +341,11 @@ async fn main() -> anyhow::Result<()> {
         )
         // MCP endpoint
         .merge(mcp_router);
+
+    // Merge virtual route MCP endpoints
+    for route_router in route_routers {
+        app = app.merge(route_router);
+    }
 
     // OAuth routes (Mode B only)
     if let Some(ref oauth_srv) = oauth_server {
@@ -244,6 +386,14 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("Dashboard enabled at /dashboard");
     }
 
+    // Start config file watcher for hot reload
+    config_watcher::start_config_watcher(
+        std::path::PathBuf::from(&cli.config),
+        config.clone(),
+        Arc::clone(&backend_manager),
+        cancel.clone(),
+    );
+
     let app = app
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http());
@@ -253,10 +403,6 @@ async fn main() -> anyhow::Result<()> {
         config.server.host.parse()?,
         config.server.port,
     );
-
-    tracing::info!(%addr, "MCP Gateway listening");
-
-    let listener = tokio::net::TcpListener::bind(addr).await?;
 
     // Graceful shutdown
     let cancel_for_shutdown = cancel.clone();
@@ -268,14 +414,59 @@ async fn main() -> anyhow::Result<()> {
         cancel_for_shutdown.cancel();
     });
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            cancel.cancelled().await;
-        })
-        .await?;
+    // Start with TLS if configured
+    #[cfg(feature = "tls")]
+    if let Some(ref tls_config) = config.server.tls {
+        let rustls_server_config = build_rustls_config(tls_config)?;
+        let axum_tls_config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(rustls_server_config));
+
+        if tls_config.client_ca_cert_path.is_some() {
+            tracing::info!(%addr, "MCP Gateway listening (HTTPS with mTLS)");
+        } else {
+            tracing::info!(%addr, "MCP Gateway listening (HTTPS)");
+        }
+
+        axum_server::bind_rustls(addr, axum_tls_config)
+            .serve(app.into_make_service())
+            .await?;
+    } else {
+        tracing::info!(%addr, "MCP Gateway listening");
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { cancel.cancelled().await })
+            .await?;
+    }
+
+    #[cfg(not(feature = "tls"))]
+    {
+        tracing::info!(%addr, "MCP Gateway listening");
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { cancel.cancelled().await })
+            .await?;
+    }
 
     // Explicitly shut down all backends (kills stdio child processes)
     backend_manager.shutdown_all().await;
+
+    // If restart was requested via dashboard, re-exec the same binary
+    if restart_requested.load(std::sync::atomic::Ordering::SeqCst) {
+        tracing::info!("Restart requested — re-executing process");
+        let exe = std::env::current_exe()?;
+        let args: Vec<String> = std::env::args().collect();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let err = std::process::Command::new(&exe).args(&args[1..]).exec();
+            anyhow::bail!("Failed to re-exec: {}", err);
+        }
+
+        #[cfg(not(unix))]
+        {
+            std::process::Command::new(&exe).args(&args[1..]).spawn()?;
+        }
+    }
 
     tracing::info!("MCP Gateway shut down");
     Ok(())
@@ -284,13 +475,10 @@ async fn main() -> anyhow::Result<()> {
 /// Health check endpoint handler.
 async fn health_handler(
     backend_manager: Arc<BackendManager>,
-    metrics: Arc<GatewayMetrics>,
+    _metrics: Arc<GatewayMetrics>,
 ) -> axum::response::Json<serde_json::Value> {
     let total = backend_manager.backend_count();
     let healthy = backend_manager.healthy_count().await;
-
-    metrics.connected_backends.set(total as i64);
-    metrics.healthy_backends.set(healthy as i64);
 
     axum::response::Json(serde_json::json!({
         "status": if healthy > 0 { "healthy" } else { "degraded" },
@@ -313,12 +501,104 @@ async fn metrics_handler(
     String::from_utf8(buffer).unwrap()
 }
 
-/// Initialize tracing/logging based on configuration.
-fn init_logging(config: &config::LoggingConfig) {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&config.level));
+/// Build a rustls ServerConfig with optional mTLS (client certificate verification).
+#[cfg(feature = "tls")]
+fn build_rustls_config(tls_config: &config::TlsConfig) -> anyhow::Result<rustls::ServerConfig> {
+    use std::io::BufReader;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-    match config.format.as_str() {
+    // Load server certificate chain
+    let cert_file = std::fs::File::open(&tls_config.cert_path)
+        .map_err(|e| anyhow::anyhow!("Failed to open cert file '{}': {}", tls_config.cert_path, e))?;
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
+        .collect::<Result<_, _>>()
+        .map_err(|e| anyhow::anyhow!("Failed to parse certificates: {}", e))?;
+
+    // Load server private key
+    let key_file = std::fs::File::open(&tls_config.key_path)
+        .map_err(|e| anyhow::anyhow!("Failed to open key file '{}': {}", tls_config.key_path, e))?;
+    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut BufReader::new(key_file))
+        .map_err(|e| anyhow::anyhow!("Failed to parse private key: {}", e))?
+        .ok_or_else(|| anyhow::anyhow!("No private key found in '{}'", tls_config.key_path))?;
+
+    // Build server config with or without client auth
+    let server_config = if let Some(ref ca_path) = tls_config.client_ca_cert_path {
+        // mTLS: require client certificate signed by the given CA
+        let ca_file = std::fs::File::open(ca_path)
+            .map_err(|e| anyhow::anyhow!("Failed to open CA cert '{}': {}", ca_path, e))?;
+        let ca_certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut BufReader::new(ca_file))
+            .collect::<Result<_, _>>()
+            .map_err(|e| anyhow::anyhow!("Failed to parse CA certificates: {}", e))?;
+
+        let mut root_store = rustls::RootCertStore::empty();
+        for cert in ca_certs {
+            root_store.add(cert)?;
+        }
+
+        let client_verifier = rustls::server::WebPkiClientVerifier::builder(root_store.into())
+            .build()
+            .map_err(|e| anyhow::anyhow!("Failed to build client verifier: {}", e))?;
+
+        rustls::ServerConfig::builder()
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(certs, key)
+            .map_err(|e| anyhow::anyhow!("Failed to build TLS config: {}", e))?
+    } else {
+        // Standard TLS without client auth
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| anyhow::anyhow!("Failed to build TLS config: {}", e))?
+    };
+
+    Ok(server_config)
+}
+
+/// Initialize tracing/logging based on configuration.
+/// When the `otlp` feature is enabled and `tracing.enabled` is true,
+/// an OpenTelemetry layer is added that exports spans via OTLP/gRPC.
+fn init_logging(logging: &config::LoggingConfig, _tracing_cfg: &config::TracingConfig) {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&logging.level));
+
+    // Try to set up OpenTelemetry if feature is enabled
+    #[cfg(feature = "otlp")]
+    if _tracing_cfg.enabled {
+        use tracing_subscriber::layer::SubscriberExt;
+        use opentelemetry::trace::TracerProvider;
+        use opentelemetry_otlp::WithExportConfig;
+
+        let exporter = opentelemetry_otlp::SpanExporter::builder()
+            .with_tonic()
+            .with_endpoint(&_tracing_cfg.otlp_endpoint)
+            .build()
+            .expect("Failed to create OTLP exporter");
+
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_batch_exporter(exporter)
+            .with_resource(opentelemetry_sdk::Resource::builder()
+                .with_service_name(_tracing_cfg.service_name.clone())
+                .build())
+            .build();
+
+        let tracer = provider.tracer("mcp-gateway");
+
+        // Build subscriber with JSON fmt + OTel (OTel layer is bound to the subscriber type)
+        let fmt_layer = tracing_subscriber::fmt::layer().json();
+        let otel_layer = tracing_opentelemetry::layer().with_tracer(tracer);
+        let subscriber = tracing_subscriber::registry()
+            .with(filter)
+            .with(fmt_layer)
+            .with(otel_layer);
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("Failed to set global subscriber");
+
+        tracing::info!("OpenTelemetry tracing enabled (OTLP endpoint: {})", _tracing_cfg.otlp_endpoint);
+        return;
+    }
+
+    // Standard logging without OTel
+    match logging.format.as_str() {
         "json" => {
             tracing_subscriber::fmt()
                 .with_env_filter(filter)

@@ -20,8 +20,17 @@ pub enum GatewayError {
     #[error("Forbidden: {0}")]
     Forbidden(String),
 
+    #[error("Request timeout: {0}")]
+    Timeout(String),
+
+    #[error("Schema validation failed: {0}")]
+    SchemaValidation(String),
+
     #[error("Backend error: {0}")]
     BackendServiceError(#[from] rmcp::ServiceError),
+
+    #[error("Tool discovery error: {0}")]
+    ToolDiscoveryError(String),
 
     #[error("Internal error: {0}")]
     Internal(String),
@@ -48,7 +57,16 @@ impl From<GatewayError> for rmcp::ErrorData {
             GatewayError::Forbidden(_) => {
                 rmcp::ErrorData::new(ErrorCode::INVALID_REQUEST, err.to_string(), None)
             }
+            GatewayError::Timeout(_) => {
+                rmcp::ErrorData::new(ErrorCode::INTERNAL_ERROR, err.to_string(), None)
+            }
+            GatewayError::SchemaValidation(_) => {
+                rmcp::ErrorData::invalid_params(err.to_string(), None)
+            }
             GatewayError::BackendServiceError(_) => {
+                rmcp::ErrorData::new(ErrorCode::INTERNAL_ERROR, err.to_string(), None)
+            }
+            GatewayError::ToolDiscoveryError(_) => {
                 rmcp::ErrorData::new(ErrorCode::INTERNAL_ERROR, err.to_string(), None)
             }
             GatewayError::Internal(_) => {

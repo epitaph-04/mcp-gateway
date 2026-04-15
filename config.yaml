@@ -4,6 +4,7 @@ server:
   mcp_path: /mcp
   health_path: /health
   metrics_path: /metrics
+  tls: null
 oauth_server:
   enabled: true
   issuer: null
@@ -25,14 +26,50 @@ oauth_server:
   auth_code_ttl_secs: 120
   cleanup_interval_secs: 300
 backends:
-- name: cf-mcp
+- name: puppeteer
   transport:
-    type: http
-    url: http://localhost:8080/mcp
+    type: stdio
+    command: bunx
+    args:
+    - -y
+    - '@modelcontextprotocol/server-puppeteer'
+    env: {}
   health_check_interval_secs: 30
   circuit_breaker:
     failure_threshold: 5
     recovery_timeout_secs: 30
+  timeout_secs: 30
+  retry:
+    max_retries: 2
+    initial_backoff_ms: 100
+    max_backoff_ms: 5000
+- name: context7
+  transport:
+    type: stdio
+    command: bunx
+    args:
+    - -y
+    - '@upstash/context7-mcp'
+    env: {}
+  health_check_interval_secs: 30
+  circuit_breaker:
+    failure_threshold: 5
+    recovery_timeout_secs: 30
+  timeout_secs: 30
+  retry:
+    max_retries: 2
+    initial_backoff_ms: 100
+    max_backoff_ms: 5000
+routes:
+- path: /mcp/n1
+  backends:
+  - context7
+  description: null
+- path: /mcp/utility
+  backends:
+  - context7
+  - puppeteer
+  description: null
 rate_limit:
   per_client:
     requests_per_second: 10
@@ -49,3 +86,21 @@ logging:
   format: json
 dashboard:
   enabled: true
+  static_dir: public
+tool_discovery:
+  enabled: true
+  mode: all
+  model: null
+  default_limit: null
+  min_score: null
+  cache_ttl_secs: null
+tracing:
+  enabled: false
+  otlp_endpoint: http://localhost:4317
+  service_name: mcp-gateway
+authorization:
+  default_policy: allow
+  rules: []
+validation:
+  enabled: false
+tenants: []

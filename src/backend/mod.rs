@@ -41,6 +41,10 @@ pub struct BackendConnection {
     pub url: Option<String>,
     /// Per-backend cancellation token for health check tasks.
     pub cancel: CancellationToken,
+    /// Per-backend request timeout.
+    pub timeout: Duration,
+    /// Per-backend retry configuration.
+    pub retry_config: crate::config::RetryConfig,
 }
 
 impl BackendConnection {
@@ -197,6 +201,8 @@ impl BackendManager {
             circuit_breaker,
             url,
             cancel,
+            timeout: Duration::from_secs(config.timeout_secs),
+            retry_config: config.retry.clone(),
         });
 
         self.backends.insert(config.name.clone(), connection);
@@ -240,13 +246,11 @@ impl BackendManager {
                                 healthy = healthy,
                                 "Health check completed"
                             );
-                        }
 
-                        // Update metrics gauges after each health check
-                        let total = manager.backend_count();
-                        let healthy = manager.healthy_count().await;
-                        metrics.connected_backends.set(total as i64);
-                        metrics.healthy_backends.set(healthy as i64);
+                            // Update per-backend gauge
+                            metrics.connected_backends.with_label_values(&[&name]).set(1);
+                            metrics.healthy_backends.with_label_values(&[&name]).set(if healthy { 1 } else { 0 });
+                        }
                     }
                 }
             }
@@ -442,7 +446,7 @@ impl BackendManager {
         Ok(all_tools)
     }
 
-    /// Route a tool call to the correct backend.
+    /// Route a tool call to the correct backend, with timeout and retry.
     pub async fn call_tool(
         &self,
         namespaced_name: &str,
@@ -456,38 +460,92 @@ impl BackendManager {
             return Err(GatewayError::BackendUnhealthy(backend.name.clone()));
         }
 
-        let params = CallToolRequestParams {
-            meta: None,
-            name: Cow::Owned(tool_name.to_string()),
-            arguments,
-            task: None,
-        };
+        let timeout = backend.timeout;
+        let retry_config = &backend.retry_config;
+        let mut last_err = None;
 
-        let result = if let (Some(token), Some(_url)) = (token, &backend.url) {
-            let svc = self.create_authed_service(&backend, token).await?;
-            svc.peer().call_tool(params).await
-        } else {
-            let guard = backend.service.lock().await;
-            if let Some(ref service) = *guard {
-                service.peer().call_tool(params).await
-            } else {
-                return Err(GatewayError::Internal(format!(
-                    "Backend {} requires authentication but no token provided",
-                    backend.name,
-                )));
-            }
-        };
+        for attempt in 0..=retry_config.max_retries {
+            if attempt > 0 {
+                let backoff_ms = std::cmp::min(
+                    retry_config.initial_backoff_ms * 2u64.saturating_pow(attempt - 1),
+                    retry_config.max_backoff_ms,
+                );
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
 
-        match result {
-            Ok(r) => {
-                backend.circuit_breaker.record_success().await;
-                Ok(r)
+                // Re-check circuit breaker
+                if !backend.circuit_breaker.is_allowed().await {
+                    return Err(GatewayError::BackendUnhealthy(backend.name.clone()));
+                }
             }
-            Err(e) => {
-                backend.circuit_breaker.record_failure().await;
-                Err(GatewayError::BackendServiceError(e))
+
+            let params = CallToolRequestParams {
+                meta: None,
+                name: Cow::Owned(tool_name.to_string()),
+                arguments: arguments.clone(),
+                task: None,
+            };
+
+            let start = std::time::Instant::now();
+            let result = {
+                let fut = async {
+                    if let (Some(token), Some(_url)) = (token, &backend.url) {
+                        let svc = self.create_authed_service(&backend, token).await?;
+                        svc.peer().call_tool(params).await.map_err(GatewayError::BackendServiceError)
+                    } else {
+                        let guard = backend.service.lock().await;
+                        if let Some(ref service) = *guard {
+                            service.peer().call_tool(params).await.map_err(GatewayError::BackendServiceError)
+                        } else {
+                            Err(GatewayError::Internal(format!(
+                                "Backend {} requires authentication but no token provided",
+                                backend.name,
+                            )))
+                        }
+                    }
+                };
+
+                match tokio::time::timeout(timeout, fut).await {
+                    Ok(r) => r,
+                    Err(_) => Err(GatewayError::Timeout(format!(
+                        "Backend {} timed out after {:?}",
+                        backend.name, timeout
+                    ))),
+                }
+            };
+            let elapsed = start.elapsed().as_secs_f64();
+
+            self.metrics.backend_request_duration
+                .with_label_values(&[backend_name, "call_tool"])
+                .observe(elapsed);
+
+            match result {
+                Ok(r) => {
+                    backend.circuit_breaker.record_success().await;
+                    return Ok(r);
+                }
+                Err(e) => {
+                    backend.circuit_breaker.record_failure().await;
+                    // Only retry on transient errors
+                    let retryable = matches!(&e,
+                        GatewayError::Timeout(_)
+                        | GatewayError::BackendServiceError(_)
+                        | GatewayError::BackendUnhealthy(_)
+                    );
+                    if !retryable || attempt == retry_config.max_retries {
+                        return Err(e);
+                    }
+                    tracing::warn!(
+                        backend = %backend.name,
+                        attempt = attempt + 1,
+                        error = %e,
+                        "Retrying tool call"
+                    );
+                    last_err = Some(e);
+                }
             }
         }
+
+        Err(last_err.unwrap_or_else(|| GatewayError::Internal("Retry loop exhausted".into())))
     }
 
     /// List all resources from all healthy backends, with namespace prefixes.
@@ -576,7 +634,7 @@ impl BackendManager {
         Ok(all_templates)
     }
 
-    /// Route a resource read to the correct backend.
+    /// Route a resource read to the correct backend, with timeout.
     pub async fn read_resource(&self, namespaced_uri: &str, token: Option<&str>) -> Result<ReadResourceResult, GatewayError> {
         let (backend_name, original_uri) = Self::split_namespaced(namespaced_uri)?;
         let backend = self.get_backend(backend_name)?;
@@ -590,20 +648,31 @@ impl BackendManager {
             uri: original_uri.to_string(),
         };
 
-        let result = if let (Some(token), Some(_url)) = (token, &backend.url) {
-            let svc = self.create_authed_service(&backend, token).await?;
-            svc.peer().read_resource(params).await
-        } else {
-            let guard = backend.service.lock().await;
-            if let Some(ref service) = *guard {
-                service.peer().read_resource(params).await
-            } else {
-                return Err(GatewayError::Internal(format!(
-                    "Backend {} requires authentication but no token provided",
-                    backend.name,
-                )));
+        let start = std::time::Instant::now();
+        let result = {
+            let fut = async {
+                if let (Some(token), Some(_url)) = (token, &backend.url) {
+                    let svc = self.create_authed_service(&backend, token).await?;
+                    svc.peer().read_resource(params).await.map_err(GatewayError::BackendServiceError)
+                } else {
+                    let guard = backend.service.lock().await;
+                    if let Some(ref service) = *guard {
+                        service.peer().read_resource(params).await.map_err(GatewayError::BackendServiceError)
+                    } else {
+                        Err(GatewayError::Internal(format!(
+                            "Backend {} requires authentication but no token provided",
+                            backend.name,
+                        )))
+                    }
+                }
+            };
+            match tokio::time::timeout(backend.timeout, fut).await {
+                Ok(r) => r,
+                Err(_) => Err(GatewayError::Timeout(format!("Backend {} timed out", backend.name))),
             }
         };
+        let elapsed = start.elapsed().as_secs_f64();
+        self.metrics.backend_request_duration.with_label_values(&[backend_name, "read_resource"]).observe(elapsed);
 
         match result {
             Ok(r) => {
@@ -612,7 +681,7 @@ impl BackendManager {
             }
             Err(e) => {
                 backend.circuit_breaker.record_failure().await;
-                Err(GatewayError::BackendServiceError(e))
+                Err(e)
             }
         }
     }
@@ -660,7 +729,7 @@ impl BackendManager {
         Ok(all_prompts)
     }
 
-    /// Route a prompt get to the correct backend.
+    /// Route a prompt get to the correct backend, with timeout.
     pub async fn get_prompt(
         &self,
         namespaced_name: &str,
@@ -680,20 +749,31 @@ impl BackendManager {
             arguments,
         };
 
-        let result = if let (Some(token), Some(_url)) = (token, &backend.url) {
-            let svc = self.create_authed_service(&backend, token).await?;
-            svc.peer().get_prompt(params).await
-        } else {
-            let guard = backend.service.lock().await;
-            if let Some(ref service) = *guard {
-                service.peer().get_prompt(params).await
-            } else {
-                return Err(GatewayError::Internal(format!(
-                    "Backend {} requires authentication but no token provided",
-                    backend.name,
-                )));
+        let start = std::time::Instant::now();
+        let result = {
+            let fut = async {
+                if let (Some(token), Some(_url)) = (token, &backend.url) {
+                    let svc = self.create_authed_service(&backend, token).await?;
+                    svc.peer().get_prompt(params).await.map_err(GatewayError::BackendServiceError)
+                } else {
+                    let guard = backend.service.lock().await;
+                    if let Some(ref service) = *guard {
+                        service.peer().get_prompt(params).await.map_err(GatewayError::BackendServiceError)
+                    } else {
+                        Err(GatewayError::Internal(format!(
+                            "Backend {} requires authentication but no token provided",
+                            backend.name,
+                        )))
+                    }
+                }
+            };
+            match tokio::time::timeout(backend.timeout, fut).await {
+                Ok(r) => r,
+                Err(_) => Err(GatewayError::Timeout(format!("Backend {} timed out", backend.name))),
             }
         };
+        let elapsed = start.elapsed().as_secs_f64();
+        self.metrics.backend_request_duration.with_label_values(&[backend_name, "get_prompt"]).observe(elapsed);
 
         match result {
             Ok(r) => {
@@ -702,9 +782,166 @@ impl BackendManager {
             }
             Err(e) => {
                 backend.circuit_breaker.record_failure().await;
-                Err(GatewayError::BackendServiceError(e))
+                Err(e)
             }
         }
+    }
+
+    // ── Route filtering helpers ──
+
+    /// Check whether a backend is allowed by the given filter.
+    /// `None` means all backends are allowed.
+    fn is_backend_allowed(name: &str, filter: Option<&[String]>) -> bool {
+        match filter {
+            None => true,
+            Some(names) => names.iter().any(|n| n == "*" || n == name),
+        }
+    }
+
+    /// Verify that a backend is reachable on this route.
+    pub fn check_route_access(
+        backend_name: &str,
+        route_backends: Option<&[String]>,
+    ) -> Result<(), GatewayError> {
+        if Self::is_backend_allowed(backend_name, route_backends) {
+            Ok(())
+        } else {
+            Err(GatewayError::BackendNotFound(format!(
+                "{} (not available on this route)",
+                backend_name
+            )))
+        }
+    }
+
+    /// List tools from backends matching the filter, with namespace prefixes.
+    /// Pass `None` to include all backends.
+    pub async fn list_tools_filtered(
+        &self,
+        token: Option<&str>,
+        filter: Option<&[String]>,
+    ) -> Result<Vec<Tool>, GatewayError> {
+        let mut all_tools = Vec::new();
+        for entry in self.backends.iter() {
+            let backend = entry.value();
+            if !Self::is_backend_allowed(&backend.name, filter) {
+                continue;
+            }
+            if !backend.circuit_breaker.is_allowed().await {
+                continue;
+            }
+            let result = if let (Some(token), Some(_url)) = (token, &backend.url) {
+                let svc = self.create_authed_service(backend, token).await?;
+                svc.peer().list_all_tools().await
+            } else {
+                let guard = backend.service.lock().await;
+                if let Some(ref service) = *guard {
+                    service.peer().list_all_tools().await
+                } else {
+                    continue;
+                }
+            };
+            match result {
+                Ok(tools) => {
+                    backend.circuit_breaker.record_success().await;
+                    for mut tool in tools {
+                        tool.name = Cow::Owned(Self::namespace(&backend.name, &tool.name));
+                        all_tools.push(tool);
+                    }
+                }
+                Err(e) => {
+                    backend.circuit_breaker.record_failure().await;
+                    tracing::error!(backend = %backend.name, error = %e, "Failed to list tools");
+                }
+            }
+        }
+        Ok(all_tools)
+    }
+
+    /// List resources from backends matching the filter.
+    pub async fn list_resources_filtered(
+        &self,
+        token: Option<&str>,
+        filter: Option<&[String]>,
+    ) -> Result<Vec<Resource>, GatewayError> {
+        let mut all = Vec::new();
+        for entry in self.backends.iter() {
+            let backend = entry.value();
+            if !Self::is_backend_allowed(&backend.name, filter) { continue; }
+            if !backend.circuit_breaker.is_allowed().await { continue; }
+            let result = if let (Some(token), Some(_url)) = (token, &backend.url) {
+                let svc = self.create_authed_service(backend, token).await?;
+                svc.peer().list_all_resources().await
+            } else {
+                let guard = backend.service.lock().await;
+                if let Some(ref service) = *guard { service.peer().list_all_resources().await } else { continue; }
+            };
+            match result {
+                Ok(resources) => {
+                    backend.circuit_breaker.record_success().await;
+                    for mut r in resources { r.raw.name = Self::namespace(&backend.name, &r.raw.name); all.push(r); }
+                }
+                Err(e) => { backend.circuit_breaker.record_failure().await; tracing::error!(backend = %backend.name, error = %e, "Failed to list resources"); }
+            }
+        }
+        Ok(all)
+    }
+
+    /// List resource templates from backends matching the filter.
+    pub async fn list_resource_templates_filtered(
+        &self,
+        token: Option<&str>,
+        filter: Option<&[String]>,
+    ) -> Result<Vec<ResourceTemplate>, GatewayError> {
+        let mut all = Vec::new();
+        for entry in self.backends.iter() {
+            let backend = entry.value();
+            if !Self::is_backend_allowed(&backend.name, filter) { continue; }
+            if !backend.circuit_breaker.is_allowed().await { continue; }
+            let result = if let (Some(token), Some(_url)) = (token, &backend.url) {
+                let svc = self.create_authed_service(backend, token).await?;
+                svc.peer().list_all_resource_templates().await
+            } else {
+                let guard = backend.service.lock().await;
+                if let Some(ref service) = *guard { service.peer().list_all_resource_templates().await } else { continue; }
+            };
+            match result {
+                Ok(templates) => {
+                    backend.circuit_breaker.record_success().await;
+                    for mut t in templates { t.raw.name = Self::namespace(&backend.name, &t.raw.name); all.push(t); }
+                }
+                Err(e) => { backend.circuit_breaker.record_failure().await; tracing::error!(backend = %backend.name, error = %e, "Failed to list resource templates"); }
+            }
+        }
+        Ok(all)
+    }
+
+    /// List prompts from backends matching the filter.
+    pub async fn list_prompts_filtered(
+        &self,
+        token: Option<&str>,
+        filter: Option<&[String]>,
+    ) -> Result<Vec<Prompt>, GatewayError> {
+        let mut all = Vec::new();
+        for entry in self.backends.iter() {
+            let backend = entry.value();
+            if !Self::is_backend_allowed(&backend.name, filter) { continue; }
+            if !backend.circuit_breaker.is_allowed().await { continue; }
+            let result = if let (Some(token), Some(_url)) = (token, &backend.url) {
+                let svc = self.create_authed_service(backend, token).await?;
+                svc.peer().list_all_prompts().await
+            } else {
+                let guard = backend.service.lock().await;
+                if let Some(ref service) = *guard { service.peer().list_all_prompts().await } else { continue; }
+            };
+            match result {
+                Ok(prompts) => {
+                    backend.circuit_breaker.record_success().await;
+                    for mut p in prompts { p.name = Self::namespace(&backend.name, &p.name); all.push(p); }
+                }
+                Err(e) => { backend.circuit_breaker.record_failure().await; tracing::error!(backend = %backend.name, error = %e, "Failed to list prompts"); }
+            }
+        }
+        Ok(all)
     }
 
     /// Get the number of connected backends.
@@ -746,6 +983,12 @@ impl BackendManager {
                 })
                 .unwrap_or_else(|| "unknown".to_string());
 
+            let (timeout_secs, max_retries) = self
+                .configs
+                .get(&name)
+                .map(|c| (c.timeout_secs, c.retry.max_retries))
+                .unwrap_or((30, 2));
+
             statuses.push(BackendStatus {
                 name,
                 transport_type,
@@ -755,6 +998,8 @@ impl BackendManager {
                     CircuitState::HalfOpen => "HalfOpen".to_string(),
                 },
                 healthy,
+                timeout_secs,
+                max_retries,
             });
         }
         statuses.sort_by(|a, b| a.name.cmp(&b.name));
@@ -769,13 +1014,18 @@ pub struct BackendStatus {
     pub transport_type: String,
     pub circuit_state: String,
     pub healthy: bool,
+    pub timeout_secs: u64,
+    pub max_retries: u32,
 }
 
 /// Start listening for cache invalidation signals and invalidate the cache layer accordingly.
+/// When a `ToolIndex` is provided, all per-user caches are cleared on tool-list changes
+/// so that each user's next `search_tools` call re-fetches with their token.
 pub fn start_cache_invalidation_listener(
     mut invalidation_rx: mpsc::Receiver<CacheInvalidation>,
     cache: Arc<CacheLayer>,
     cancel: tokio_util::sync::CancellationToken,
+    tool_index: Option<Arc<crate::discovery::index::ToolIndex>>,
 ) {
     tokio::spawn(async move {
         loop {
@@ -786,6 +1036,12 @@ pub fn start_cache_invalidation_listener(
                         Some(CacheInvalidation::ToolListChanged(backend)) => {
                             tracing::info!(backend = %backend, "Invalidating tool cache");
                             cache.invalidate_tools();
+
+                            // Clear all per-user discovery caches so they
+                            // re-populate on next search_tools call
+                            if let Some(ref index) = tool_index {
+                                index.invalidate_all();
+                            }
                         }
                         Some(CacheInvalidation::ResourceListChanged(backend)) => {
                             tracing::info!(backend = %backend, "Invalidating resource cache");

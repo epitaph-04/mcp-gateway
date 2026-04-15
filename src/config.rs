@@ -3,6 +3,15 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+/// Virtual route: an MCP endpoint that serves a subset of backends.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct RouteConfig {
+    pub path: String,
+    pub backends: Vec<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct GatewayConfig {
     pub server: ServerConfig,
@@ -11,6 +20,8 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub backends: Vec<BackendConfig>,
     #[serde(default)]
+    pub routes: Vec<RouteConfig>,
+    #[serde(default)]
     pub rate_limit: RateLimitConfig,
     #[serde(default)]
     pub cache: CacheConfig,
@@ -18,7 +29,88 @@ pub struct GatewayConfig {
     pub logging: LoggingConfig,
     #[serde(default)]
     pub dashboard: DashboardConfig,
+    #[serde(default)]
+    pub tool_discovery: ToolDiscoveryConfig,
+    #[serde(default)]
+    pub tracing: TracingConfig,
+    #[serde(default)]
+    pub authorization: crate::auth::policy::AuthorizationConfig,
+    #[serde(default)]
+    pub validation: ValidationConfig,
+    #[serde(default)]
+    pub tenants: Vec<TenantConfig>,
 }
+
+/// Tool input schema validation configuration.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct ValidationConfig {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+impl Default for ValidationConfig {
+    fn default() -> Self {
+        Self { enabled: false }
+    }
+}
+
+/// Tenant configuration for multi-tenancy.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct TenantConfig {
+    pub id: String,
+    pub name: String,
+    /// JWT claim field to match for tenant resolution.
+    #[serde(default = "default_tenant_claim")]
+    pub claim_field: String,
+    /// Value the claim must have to match this tenant.
+    pub claim_value: String,
+    /// Backends visible to this tenant. Empty means all.
+    #[serde(default)]
+    pub allowed_backends: Vec<String>,
+    /// Per-tenant rate limit override.
+    #[serde(default)]
+    pub rate_limit: Option<RateBucketConfig>,
+    /// Per-tenant usage quota.
+    #[serde(default)]
+    pub quota: Option<QuotaConfig>,
+}
+
+fn default_tenant_claim() -> String {
+    "org".to_string()
+}
+
+/// Per-tenant usage quota.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct QuotaConfig {
+    #[serde(default)]
+    pub max_calls_per_hour: Option<u64>,
+    #[serde(default)]
+    pub max_calls_per_day: Option<u64>,
+}
+
+/// OpenTelemetry tracing configuration.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct TracingConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_otlp_endpoint")]
+    pub otlp_endpoint: String,
+    #[serde(default = "default_service_name")]
+    pub service_name: String,
+}
+
+impl Default for TracingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            otlp_endpoint: default_otlp_endpoint(),
+            service_name: default_service_name(),
+        }
+    }
+}
+
+fn default_otlp_endpoint() -> String { "http://localhost:4317".to_string() }
+fn default_service_name() -> String { "mcp-gateway".to_string() }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ServerConfig {
@@ -32,6 +124,22 @@ pub struct ServerConfig {
     pub health_path: String,
     #[serde(default = "default_metrics_path")]
     pub metrics_path: String,
+    /// TLS configuration (requires `tls` feature).
+    #[serde(default)]
+    pub tls: Option<TlsConfig>,
+}
+
+/// TLS configuration for HTTPS and mTLS.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct TlsConfig {
+    /// Path to the server certificate PEM file.
+    pub cert_path: String,
+    /// Path to the server private key PEM file.
+    pub key_path: String,
+    /// Path to the CA certificate PEM file for client certificate verification (mTLS).
+    /// When set, clients must present a certificate signed by this CA.
+    #[serde(default)]
+    pub client_ca_cert_path: Option<String>,
 }
 
 fn default_host() -> String {
@@ -58,7 +166,45 @@ pub struct BackendConfig {
     pub health_check_interval_secs: u64,
     #[serde(default)]
     pub circuit_breaker: CircuitBreakerConfig,
+    /// Per-backend request timeout in seconds (default 30).
+    #[serde(default = "default_timeout")]
+    pub timeout_secs: u64,
+    /// Retry configuration for transient failures.
+    #[serde(default)]
+    pub retry: RetryConfig,
 }
+
+fn default_timeout() -> u64 {
+    30
+}
+
+/// Configuration for retry with exponential backoff.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct RetryConfig {
+    /// Maximum number of retries (0 = no retries).
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+    /// Initial backoff in milliseconds.
+    #[serde(default = "default_initial_backoff_ms")]
+    pub initial_backoff_ms: u64,
+    /// Maximum backoff in milliseconds.
+    #[serde(default = "default_max_backoff_ms")]
+    pub max_backoff_ms: u64,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            max_retries: 2,
+            initial_backoff_ms: 100,
+            max_backoff_ms: 5000,
+        }
+    }
+}
+
+fn default_max_retries() -> u32 { 2 }
+fn default_initial_backoff_ms() -> u64 { 100 }
+fn default_max_backoff_ms() -> u64 { 5000 }
 
 fn default_health_check_interval() -> u64 {
     30
@@ -202,17 +348,76 @@ fn default_log_format() -> String {
 pub struct DashboardConfig {
     #[serde(default = "default_dashboard_enabled")]
     pub enabled: bool,
+    /// Path to the built dashboard-ui dist directory.
+    #[serde(default = "default_dashboard_static_dir")]
+    pub static_dir: String,
 }
 
 impl Default for DashboardConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            static_dir: default_dashboard_static_dir(),
         }
     }
 }
 
+fn default_dashboard_static_dir() -> String {
+    "public".to_string()
+}
+
 fn default_dashboard_enabled() -> bool {
+    true
+}
+
+/// Controls how tools are presented to the LLM.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolDiscoveryMode {
+    /// Only expose `search_tools` and `execute_tool` meta-tools (semantic search).
+    Semantic,
+    /// List all backend tools directly (original behaviour).
+    All,
+}
+
+impl Default for ToolDiscoveryMode {
+    fn default() -> Self {
+        Self::Semantic
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct ToolDiscoveryConfig {
+    #[serde(default = "default_tool_discovery_enabled")]
+    pub enabled: bool,
+    /// `semantic` (default) — only meta-tools; `all` — list every backend tool.
+    #[serde(default)]
+    pub mode: ToolDiscoveryMode,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub default_limit: Option<usize>,
+    #[serde(default)]
+    pub min_score: Option<f32>,
+    /// Per-user cache TTL in seconds (default 300).
+    #[serde(default)]
+    pub cache_ttl_secs: Option<u64>,
+}
+
+impl Default for ToolDiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: ToolDiscoveryMode::default(),
+            model: None,
+            default_limit: Some(10),
+            min_score: None,
+            cache_ttl_secs: Some(300),
+        }
+    }
+}
+
+fn default_tool_discovery_enabled() -> bool {
     true
 }
 
