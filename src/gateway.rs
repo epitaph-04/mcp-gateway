@@ -596,6 +596,9 @@ impl GatewayHandler {
                 let elapsed = start.elapsed().as_secs_f64();
                 self.metrics.tool_call_success.with_label_values(&[backend_name, _original_name]).inc();
                 self.metrics.tool_call_duration.with_label_values(&[backend_name, _original_name, "success"]).observe(elapsed);
+                if let Some(ref index) = self.tool_index {
+                    index.record_usage(&tool_name);
+                }
                 Ok(result)
             }
             Err(e) => {

@@ -80,6 +80,7 @@ pub struct ToolIndex {
     cache_ttl: Duration,
     usage_boost_factor: f32,
     overrides: HashMap<String, ToolOverride>,
+    usage_counts: DashMap<String, u64>,
 }
 
 impl ToolIndex {
@@ -118,6 +119,7 @@ impl ToolIndex {
             cache_ttl,
             usage_boost_factor: config.usage_boost_factor.unwrap_or(0.1),
             overrides: config.overrides.clone(),
+            usage_counts: DashMap::new(),
         })
     }
 
@@ -247,7 +249,10 @@ impl ToolIndex {
             .entries
             .iter()
             .filter_map(|entry| {
-                let score = cosine_similarity(query_vec, &entry.embedding);
+                let semantic_score = cosine_similarity(query_vec, &entry.embedding);
+                let usage_count = self.usage_counts.get(&entry.name).map(|c| *c).unwrap_or(0);
+                let boost = 1.0 + self.usage_boost_factor * ((usage_count as f32) + 1.0).ln();
+                let score = semantic_score * boost;
                 if score >= min_score {
                     Some(ToolSearchResult {
                         name: entry.name.clone(),
@@ -282,6 +287,14 @@ impl ToolIndex {
                 "Cleared all per-user tool discovery caches"
             );
         }
+    }
+
+    /// Record a tool call for usage-based boosting.
+    pub fn record_usage(&self, tool_name: &str) {
+        self.usage_counts
+            .entry(tool_name.to_string())
+            .and_modify(|c| *c += 1)
+            .or_insert(1);
     }
 }
 
