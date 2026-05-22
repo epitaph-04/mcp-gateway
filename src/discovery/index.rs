@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -6,7 +7,7 @@ use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
 use rmcp::model::Tool;
 use serde::Serialize;
 
-use crate::config::ToolDiscoveryConfig;
+use crate::config::{ToolDiscoveryConfig, ToolOverride};
 
 /// A tool stored in the index alongside its precomputed embedding vector.
 struct IndexedTool {
@@ -32,6 +33,41 @@ pub struct ToolSearchResult {
     pub score: f32,
 }
 
+/// Build enriched embedding text from a tool's name, description, and input schema.
+fn build_embedding_text(tool: &Tool, overrides: &HashMap<String, ToolOverride>) -> String {
+    let name = tool.name.as_ref();
+    let desc = tool.description.as_deref().unwrap_or("");
+    let mut text = format!("{}: {}", name, desc);
+
+    if let Some(properties) = tool.input_schema.get("properties").and_then(|p| p.as_object()) {
+        let params: Vec<String> = properties
+            .iter()
+            .map(|(param_name, param_schema)| {
+                let param_type = param_schema.get("type").and_then(|t| t.as_str()).unwrap_or("any");
+                let param_desc = param_schema.get("description").and_then(|d| d.as_str()).unwrap_or("");
+                if param_desc.is_empty() {
+                    format!("{} ({})", param_name, param_type)
+                } else {
+                    format!("{} ({}) - {}", param_name, param_type, param_desc)
+                }
+            })
+            .collect();
+        if !params.is_empty() {
+            text.push_str("\nParameters: ");
+            text.push_str(&params.join(", "));
+        }
+    }
+
+    if let Some(override_config) = overrides.get(name) {
+        if !override_config.keywords.is_empty() {
+            text.push_str("\nKeywords: ");
+            text.push_str(&override_config.keywords);
+        }
+    }
+
+    text
+}
+
 /// Semantic search index over MCP tools, with per-user caching.
 ///
 /// Each user gets their own embedded tool index based on which tools their
@@ -42,6 +78,8 @@ pub struct ToolIndex {
     default_limit: usize,
     min_score: f32,
     cache_ttl: Duration,
+    usage_boost_factor: f32,
+    overrides: HashMap<String, ToolOverride>,
 }
 
 impl ToolIndex {
@@ -78,6 +116,8 @@ impl ToolIndex {
             default_limit: config.default_limit.unwrap_or(10),
             min_score: config.min_score.unwrap_or(0.0),
             cache_ttl,
+            usage_boost_factor: config.usage_boost_factor.unwrap_or(0.1),
+            overrides: config.overrides.clone(),
         })
     }
 
@@ -121,10 +161,7 @@ impl ToolIndex {
 
         let texts: Vec<String> = tools
             .iter()
-            .map(|t| {
-                let desc = t.description.as_deref().unwrap_or("");
-                format!("{}: {}", t.name, desc)
-            })
+            .map(|t| build_embedding_text(t, &self.overrides))
             .collect();
 
         let embeddings = self.embed_texts(texts).await?;
