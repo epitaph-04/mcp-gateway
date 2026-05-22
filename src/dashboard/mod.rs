@@ -144,6 +144,7 @@ pub fn router(state: DashboardState, static_dir: &str) -> Router {
         .route("/api/tokens/revoke", post(api_revoke_token))
         .route("/api/playground/search", post(api_playground_search))
         .route("/api/playground/execute", post(api_playground_execute))
+        .route("/api/playground/tools", get(api_playground_tools))
         .fallback_service(ServeDir::new(static_dir))
         .with_state(state)
 }
@@ -560,6 +561,41 @@ async fn api_playground_search(
         Ok(results) => {
             let elapsed_ms = start.elapsed().as_millis() as u64;
             axum::Json(serde_json::json!({"results": results, "elapsed_ms": elapsed_ms})).into_response()
+        }
+        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+async fn api_playground_tools(
+    State(state): State<DashboardState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    let token = match extract_bearer(&headers) {
+        Some(t) => t,
+        None => return (axum::http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error": "unauthorized"}))).into_response(),
+    };
+
+    if state.oauth_server.as_ref().and_then(|s| s.validate_jwt(&token).ok()).is_none() {
+        return (axum::http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error": "invalid token"}))).into_response();
+    }
+
+    match state.backend_manager.list_tools_filtered(Some(&token), None).await {
+        Ok(tools) => {
+            let mut grouped: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+            for tool in &tools {
+                let name = tool.name.as_ref();
+                let (backend, tool_name) = name.split_once("__").unwrap_or(("unknown", name));
+                grouped.entry(backend.to_string()).or_default().push(serde_json::json!({
+                    "name": name,
+                    "short_name": tool_name,
+                    "description": tool.description.as_deref().unwrap_or(""),
+                    "input_schema": serde_json::to_value(&*tool.input_schema).unwrap_or_default(),
+                }));
+            }
+            let backends: Vec<serde_json::Value> = grouped.into_iter()
+                .map(|(name, tools)| serde_json::json!({"name": name, "tool_count": tools.len(), "tools": tools}))
+                .collect();
+            axum::Json(serde_json::json!({"backends": backends})).into_response()
         }
         Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({"error": e.to_string()}))).into_response(),
     }
