@@ -47,10 +47,11 @@ pub struct ToolIndex {
 impl ToolIndex {
     /// Create a new ToolIndex, loading the embedding model.
     pub fn new(config: &ToolDiscoveryConfig) -> Result<Self, crate::error::GatewayError> {
-        let model_name = config.model.as_deref().unwrap_or("all-MiniLM-L6-v2");
+        let model_name = config.model.as_deref().unwrap_or("bge-base-en-v1.5");
 
         let embedding_model = match model_name {
             "all-MiniLM-L6-v2" => EmbeddingModel::AllMiniLML6V2,
+            "bge-base-en-v1.5" => EmbeddingModel::BGEBaseENV15,
             other => {
                 return Err(crate::error::GatewayError::ToolDiscoveryError(format!(
                     "Unsupported embedding model: {}",
