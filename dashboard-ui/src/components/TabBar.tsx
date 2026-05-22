@@ -6,6 +6,7 @@ export default function TabBar(props: { active: string; onChange: (tab: string) 
     { id: "analytics", label: "Analytics" },
     { id: "logs", label: "Logs" },
     { id: "health", label: "Health" },
+    { id: "sessions", label: "Sessions" },
   ];
 
   return (

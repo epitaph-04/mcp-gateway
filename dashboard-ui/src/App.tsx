@@ -14,6 +14,7 @@ import ToolExplorer from "./components/ToolExplorer";
 import UsageAnalytics from "./components/UsageAnalytics";
 import LogViewer from "./components/LogViewer";
 import HealthTimeline from "./components/HealthTimeline";
+import SessionViewer from "./components/SessionViewer";
 
 const EMPTY: DashboardData = {
   total_backends: 0,
@@ -97,6 +98,9 @@ export default function App() {
         </Show>
         <Show when={activeTab() === "health"}>
           <HealthTimeline />
+        </Show>
+        <Show when={activeTab() === "sessions"}>
+          <SessionViewer />
         </Show>
       </div>
       <AddBackendModal
