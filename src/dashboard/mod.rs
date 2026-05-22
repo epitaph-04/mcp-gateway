@@ -141,8 +141,23 @@ pub fn router(state: DashboardState, static_dir: &str) -> Router {
             move || serve_index(path.clone())
         }))
         .route("/dashboard/oauth/callback", get(|| async {
-            let html = include_str!("../../public/oauth-callback.html");
-            axum::response::Html(html)
+            axum::response::Html(r#"<!DOCTYPE html>
+<html><head><title>OAuth Callback</title></head><body><p>Completing login...</p>
+<script>
+(async()=>{const p=new URLSearchParams(location.search),code=p.get('code'),err=p.get('error');
+if(err){document.body.innerHTML='<p style="color:red">'+err+'</p>';return}
+if(!code){document.body.innerHTML='<p style="color:red">No code</p>';return}
+const v=opener?.sessionStorage?.getItem('pkce_verifier')||'',c=opener?.sessionStorage?.getItem('oauth_client_id')||'';
+if(!v||!c){document.body.innerHTML='<p style="color:red">Missing PKCE data. Try again.</p>';return}
+const r=await fetch('/oauth/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
+body:new URLSearchParams({grant_type:'authorization_code',code,client_id:c,redirect_uri:location.origin+'/dashboard/oauth/callback',code_verifier:v})});
+const d=await r.json();
+if(d.access_token){localStorage.setItem('mcp_playground_token',d.access_token);
+opener?.postMessage({type:'oauth_token',token:d.access_token},'*');
+document.body.innerHTML='<p style="color:green">✓ Logged in! Closing...</p>';setTimeout(()=>close(),1000)}
+else{document.body.innerHTML='<p style="color:red">'+(d.error_description||d.error||'failed')+'</p>'}
+})();
+</script></body></html>"#)
         }))
         .route("/api/stream", get(api_stream))
         .route("/api/status", get(api_status))
