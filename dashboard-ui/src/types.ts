@@ -52,3 +52,21 @@ export interface DashboardData {
   uptime_secs: number;
   audit: { events: AuditEvent[] };
 }
+
+export interface SearchResult {
+  name: string;
+  description: string;
+  input_schema: Record<string, any>;
+  score: number;
+}
+
+export interface SearchResponse {
+  results: SearchResult[];
+  elapsed_ms: number;
+}
+
+export interface ExecuteResponse {
+  result?: any;
+  error?: string;
+  elapsed_ms: number;
+}
