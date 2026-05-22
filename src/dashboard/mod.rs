@@ -140,6 +140,10 @@ pub fn router(state: DashboardState, static_dir: &str) -> Router {
             let path = index_path.clone();
             move || serve_index(path.clone())
         }))
+        .route("/dashboard/oauth/callback", get(|| async {
+            let html = include_str!("../../public/oauth-callback.html");
+            axum::response::Html(html)
+        }))
         .route("/api/stream", get(api_stream))
         .route("/api/status", get(api_status))
         .route("/api/audit", get(api_audit))

@@ -21,6 +21,15 @@ export default function SearchPlayground() {
     else localStorage.removeItem(TOKEN_KEY);
   }
 
+  // Listen for OAuth callback postMessage
+  if (typeof window !== "undefined") {
+    window.addEventListener("message", (e) => {
+      if (e.data?.type === "oauth_token" && e.data.token) {
+        saveToken(e.data.token);
+      }
+    });
+  }
+
   async function doSearch() {
     if (!token() || !query()) return;
     setSearching(true);
@@ -79,6 +88,29 @@ export default function SearchPlayground() {
         <Show when={token()}>
           <span class="auth-ok">✓</span>
           <button class="btn-sm btn-muted" onClick={() => saveToken("")}>Clear</button>
+        </Show>
+        <Show when={!token()}>
+          <button class="btn-sm btn-accent" onClick={async () => {
+            // Auto-register dashboard client
+            const regRes = await fetch("/oauth/register", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ client_name: "Dashboard", redirect_uris: [window.location.origin + "/dashboard/oauth/callback"], grant_types: ["authorization_code"], response_types: ["code"], token_endpoint_auth_method: "none" })
+            });
+            const reg = await regRes.json();
+            const clientId = reg.client_id;
+            // Generate PKCE
+            const verifier = crypto.randomUUID() + crypto.randomUUID();
+            const encoded = new TextEncoder().encode(verifier);
+            const hash = await crypto.subtle.digest("SHA-256", encoded);
+            const challenge = btoa(String.fromCharCode(...new Uint8Array(hash))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+            sessionStorage.setItem("pkce_verifier", verifier);
+            sessionStorage.setItem("oauth_client_id", clientId);
+            const url = `/oauth/authorize?client_id=${clientId}&redirect_uri=${encodeURIComponent(window.location.origin + "/dashboard/oauth/callback")}&response_type=code&code_challenge=${challenge}&code_challenge_method=S256&state=playground`;
+            window.open(url, "_blank", "width=500,height=700");
+          }}>
+            Login with OAuth
+          </button>
         </Show>
       </div>
 

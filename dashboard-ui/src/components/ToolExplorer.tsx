@@ -18,6 +18,15 @@ interface BackendGroup {
 
 export default function ToolExplorer(props: { metrics: ToolMetric[] }) {
   const [token, setToken] = createSignal(localStorage.getItem(TOKEN_KEY) || "");
+
+  // Listen for OAuth callback
+  if (typeof window !== "undefined") {
+    window.addEventListener("message", (e) => {
+      if (e.data?.type === "oauth_token" && e.data.token) {
+        setToken(e.data.token);
+      }
+    });
+  }
   const [backends, setBackends] = createSignal<BackendGroup[]>([]);
   const [filter, setFilter] = createSignal("");
   const [expanded, setExpanded] = createSignal<Set<string>>(new Set());
@@ -79,6 +88,20 @@ export default function ToolExplorer(props: { metrics: ToolMetric[] }) {
           onInput={(e) => { setToken(e.currentTarget.value); localStorage.setItem(TOKEN_KEY, e.currentTarget.value); }}
         />
         <Show when={token()}><span class="auth-ok">✓</span></Show>
+        <Show when={!token()}>
+          <button class="btn-sm btn-accent" onClick={async () => {
+            const regRes = await fetch("/oauth/register", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ client_name: "Dashboard", redirect_uris: [window.location.origin + "/dashboard/oauth/callback"], grant_types: ["authorization_code"], response_types: ["code"], token_endpoint_auth_method: "none" }) });
+            const reg = await regRes.json();
+            const verifier = crypto.randomUUID() + crypto.randomUUID();
+            const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+            const challenge = btoa(String.fromCharCode(...new Uint8Array(hash))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+            sessionStorage.setItem("pkce_verifier", verifier);
+            sessionStorage.setItem("oauth_client_id", reg.client_id);
+            window.open(`/oauth/authorize?client_id=${reg.client_id}&redirect_uri=${encodeURIComponent(window.location.origin + "/dashboard/oauth/callback")}&response_type=code&code_challenge=${challenge}&code_challenge_method=S256&state=tools`, "_blank", "width=500,height=700");
+          }}>
+            Login with OAuth
+          </button>
+        </Show>
         <button class="btn-sm btn-accent" onClick={loadTools} disabled={loading() || !token()}>
           {loading() ? "..." : "Refresh"}
         </button>
