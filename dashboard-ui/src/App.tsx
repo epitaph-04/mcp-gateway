@@ -13,6 +13,7 @@ import SearchPlayground from "./components/SearchPlayground";
 import ToolExplorer from "./components/ToolExplorer";
 import UsageAnalytics from "./components/UsageAnalytics";
 import LogViewer from "./components/LogViewer";
+import HealthTimeline from "./components/HealthTimeline";
 
 const EMPTY: DashboardData = {
   total_backends: 0,
@@ -93,6 +94,9 @@ export default function App() {
         </Show>
         <Show when={activeTab() === "logs"}>
           <LogViewer />
+        </Show>
+        <Show when={activeTab() === "health"}>
+          <HealthTimeline />
         </Show>
       </div>
       <AddBackendModal
