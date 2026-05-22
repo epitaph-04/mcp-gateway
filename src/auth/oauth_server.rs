@@ -209,6 +209,11 @@ impl OAuthServer {
         self.clients.len()
     }
 
+    /// List all registered clients.
+    pub fn list_clients(&self) -> Vec<(String, String)> {
+        self.clients.iter().map(|e| (e.value().client_id.clone(), e.value().client_name.clone())).collect()
+    }
+
     /// Begin an authorization flow: validate the MCP client's request, generate
     /// PKCE for the upstream leg, store PendingAuth, and return the upstream
     /// authorization URL to redirect the user to.

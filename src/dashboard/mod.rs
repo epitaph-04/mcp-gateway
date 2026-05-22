@@ -158,6 +158,7 @@ pub fn router(state: DashboardState, static_dir: &str) -> Router {
         .route("/api/analytics", get(api_analytics))
         .route("/api/logs", get(api_logs))
         .route("/api/health-timeline", get(api_health_timeline))
+        .route("/api/sessions", get(api_sessions))
         .fallback_service(ServeDir::new(static_dir))
         .with_state(state)
 }
@@ -664,5 +665,22 @@ async fn api_health_timeline(
     axum::Json(serde_json::json!({
         "events": state.health_timeline.get_all(),
         "current": state.health_timeline.get_current_states(),
+    }))
+}
+
+async fn api_sessions(
+    State(state): State<DashboardState>,
+) -> axum::Json<serde_json::Value> {
+    let clients: Vec<serde_json::Value> = state.oauth_server.as_ref()
+        .map(|s| s.list_clients().into_iter().map(|(id, name)| serde_json::json!({"client_id": id, "client_name": name})).collect())
+        .unwrap_or_default();
+
+    let caches: Vec<serde_json::Value> = state.tool_index.as_ref()
+        .map(|idx| idx.list_caches().into_iter().map(|(user, count, age)| serde_json::json!({"user": user, "tool_count": count, "age_secs": age})).collect())
+        .unwrap_or_default();
+
+    axum::Json(serde_json::json!({
+        "oauth_clients": clients,
+        "index_caches": caches,
     }))
 }

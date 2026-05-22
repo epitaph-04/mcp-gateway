@@ -296,6 +296,16 @@ impl ToolIndex {
             .and_modify(|c| *c += 1)
             .or_insert(1);
     }
+
+    /// List all cached user indexes with their tool count and age.
+    pub fn list_caches(&self) -> Vec<(String, usize, u64)> {
+        self.user_caches.iter().map(|entry| {
+            let user = entry.key().clone();
+            let count = entry.value().entries.len();
+            let age_secs = entry.value().created_at.elapsed().as_secs();
+            (user, count, age_secs)
+        }).collect()
+    }
 }
 
 /// Compute cosine similarity between two vectors.
