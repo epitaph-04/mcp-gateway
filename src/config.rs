@@ -386,6 +386,13 @@ impl Default for ToolDiscoveryMode {
     }
 }
 
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+pub struct ToolOverride {
+    /// Additional keywords appended to embedding text for this tool.
+    #[serde(default)]
+    pub keywords: String,
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ToolDiscoveryConfig {
     #[serde(default = "default_tool_discovery_enabled")]
@@ -402,6 +409,12 @@ pub struct ToolDiscoveryConfig {
     /// Per-user cache TTL in seconds (default 300).
     #[serde(default)]
     pub cache_ttl_secs: Option<u64>,
+    /// Multiplier for usage-based score boost. 0 disables. Default 0.1.
+    #[serde(default)]
+    pub usage_boost_factor: Option<f32>,
+    /// Per-tool keyword overrides to improve embedding quality.
+    #[serde(default)]
+    pub overrides: HashMap<String, ToolOverride>,
 }
 
 impl Default for ToolDiscoveryConfig {
@@ -413,6 +426,8 @@ impl Default for ToolDiscoveryConfig {
             default_limit: Some(10),
             min_score: None,
             cache_ttl_secs: Some(300),
+            usage_boost_factor: Some(0.1),
+            overrides: HashMap::new(),
         }
     }
 }
