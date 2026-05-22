@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html>
+<head><title>OAuth Callback</title></head>
+<body>
+<p>Completing login...</p>
+<script>
+(async () => {
+  const params = new URLSearchParams(window.location.search);
+  const code = params.get('code');
+  const error = params.get('error');
+
+  if (error) {
+    document.body.innerHTML = '<p style="color:red">OAuth error: ' + error + '</p>';
+    return;
+  }
+
+  if (!code) {
+    document.body.innerHTML = '<p style="color:red">No authorization code received</p>';
+    return;
+  }
+
+  // Get PKCE verifier and client_id from opener's sessionStorage
+  const verifier = window.opener?.sessionStorage?.getItem('pkce_verifier') || '';
+  const clientId = window.opener?.sessionStorage?.getItem('oauth_client_id') || '';
+
+  if (!verifier || !clientId) {
+    document.body.innerHTML = '<p style="color:red">Missing PKCE verifier or client ID. Please try again.</p>';
+    return;
+  }
+
+  try {
+    const res = await fetch('/oauth/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code: code,
+        client_id: clientId,
+        redirect_uri: window.location.origin + '/dashboard/oauth/callback',
+        code_verifier: verifier
+      })
+    });
+
+    const data = await res.json();
+    if (data.access_token) {
+      localStorage.setItem('mcp_playground_token', data.access_token);
+      if (window.opener) {
+        window.opener.postMessage({ type: 'oauth_token', token: data.access_token }, '*');
+      }
+      document.body.innerHTML = '<p style="color:green">✓ Logged in! You can close this window.</p>';
+      setTimeout(() => window.close(), 1000);
+    } else {
+      document.body.innerHTML = '<p style="color:red">Token exchange failed: ' + (data.error_description || data.error || 'unknown') + '</p>';
+    }
+  } catch (e) {
+    document.body.innerHTML = '<p style="color:red">Error: ' + e.message + '</p>';
+  }
+})();
+</script>
+</body>
+</html>
