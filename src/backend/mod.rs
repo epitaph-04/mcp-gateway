@@ -408,49 +408,6 @@ impl BackendManager {
             ))
         })
     }
-
-    /// List all tools from all healthy backends, with namespace prefixes.
-    pub async fn list_all_tools(&self, token: Option<&str>) -> Result<Vec<Tool>, GatewayError> {
-        let mut all_tools = Vec::new();
-
-        for entry in self.backends.iter() {
-            let backend = entry.value();
-            if !backend.circuit_breaker.is_allowed().await {
-                tracing::warn!(backend = %backend.name, "Skipping unhealthy backend for tool listing");
-                continue;
-            }
-
-            let result = if let (Some(token), Some(_url)) = (token, &backend.url) {
-                let svc = self.create_authed_service(backend, token).await?;
-                svc.peer().list_all_tools().await
-            } else {
-                let guard = backend.service.lock().await;
-                if let Some(ref service) = *guard {
-                    service.peer().list_all_tools().await
-                } else {
-                    tracing::debug!(backend = %backend.name, "Skipping auth-deferred backend (no token)");
-                    continue;
-                }
-            };
-
-            match result {
-                Ok(tools) => {
-                    backend.circuit_breaker.record_success().await;
-                    for mut tool in tools {
-                        tool.name = Cow::Owned(Self::namespace(&backend.name, &tool.name));
-                        all_tools.push(tool);
-                    }
-                }
-                Err(e) => {
-                    backend.circuit_breaker.record_failure().await;
-                    tracing::error!(backend = %backend.name, error = %e, "Failed to list tools from backend");
-                }
-            }
-        }
-
-        Ok(all_tools)
-    }
-
     /// Route a tool call to the correct backend, with timeout and retry.
     pub async fn call_tool(
         &self,
@@ -552,93 +509,6 @@ impl BackendManager {
 
         Err(last_err.unwrap_or_else(|| GatewayError::Internal("Retry loop exhausted".into())))
     }
-
-    /// List all resources from all healthy backends, with namespace prefixes.
-    pub async fn list_all_resources(&self, token: Option<&str>) -> Result<Vec<Resource>, GatewayError> {
-        let mut all_resources = Vec::new();
-
-        for entry in self.backends.iter() {
-            let backend = entry.value();
-            if !backend.circuit_breaker.is_allowed().await {
-                tracing::warn!(backend = %backend.name, "Skipping unhealthy backend for resource listing");
-                continue;
-            }
-
-            let result = if let (Some(token), Some(_url)) = (token, &backend.url) {
-                let svc = self.create_authed_service(backend, token).await?;
-                svc.peer().list_all_resources().await
-            } else {
-                let guard = backend.service.lock().await;
-                if let Some(ref service) = *guard {
-                    service.peer().list_all_resources().await
-                } else {
-                    tracing::debug!(backend = %backend.name, "Skipping auth-deferred backend (no token)");
-                    continue;
-                }
-            };
-
-            match result {
-                Ok(resources) => {
-                    backend.circuit_breaker.record_success().await;
-                    for mut resource in resources {
-                        resource.raw.name =
-                            Self::namespace(&backend.name, &resource.raw.name);
-                        all_resources.push(resource);
-                    }
-                }
-                Err(e) => {
-                    backend.circuit_breaker.record_failure().await;
-                    tracing::error!(backend = %backend.name, error = %e, "Failed to list resources from backend");
-                }
-            }
-        }
-
-        Ok(all_resources)
-    }
-
-    /// List all resource templates from all healthy backends, with namespace prefixes.
-    pub async fn list_all_resource_templates(&self, token: Option<&str>) -> Result<Vec<ResourceTemplate>, GatewayError> {
-        let mut all_templates = Vec::new();
-
-        for entry in self.backends.iter() {
-            let backend = entry.value();
-            if !backend.circuit_breaker.is_allowed().await {
-                tracing::warn!(backend = %backend.name, "Skipping unhealthy backend for resource template listing");
-                continue;
-            }
-
-            let result = if let (Some(token), Some(_url)) = (token, &backend.url) {
-                let svc = self.create_authed_service(backend, token).await?;
-                svc.peer().list_all_resource_templates().await
-            } else {
-                let guard = backend.service.lock().await;
-                if let Some(ref service) = *guard {
-                    service.peer().list_all_resource_templates().await
-                } else {
-                    tracing::debug!(backend = %backend.name, "Skipping auth-deferred backend (no token)");
-                    continue;
-                }
-            };
-
-            match result {
-                Ok(templates) => {
-                    backend.circuit_breaker.record_success().await;
-                    for mut template in templates {
-                        template.raw.name =
-                            Self::namespace(&backend.name, &template.raw.name);
-                        all_templates.push(template);
-                    }
-                }
-                Err(e) => {
-                    backend.circuit_breaker.record_failure().await;
-                    tracing::error!(backend = %backend.name, error = %e, "Failed to list resource templates from backend");
-                }
-            }
-        }
-
-        Ok(all_templates)
-    }
-
     /// Route a resource read to the correct backend, with timeout.
     pub async fn read_resource(&self, namespaced_uri: &str, token: Option<&str>) -> Result<ReadResourceResult, GatewayError> {
         let (backend_name, original_uri) = Self::split_namespaced(namespaced_uri)?;
@@ -690,50 +560,6 @@ impl BackendManager {
             }
         }
     }
-
-    /// List all prompts from all healthy backends, with namespace prefixes.
-    pub async fn list_all_prompts(&self, token: Option<&str>) -> Result<Vec<Prompt>, GatewayError> {
-        let mut all_prompts = Vec::new();
-
-        for entry in self.backends.iter() {
-            let backend = entry.value();
-            if !backend.circuit_breaker.is_allowed().await {
-                tracing::warn!(backend = %backend.name, "Skipping unhealthy backend for prompt listing");
-                continue;
-            }
-
-            let result = if let (Some(token), Some(_url)) = (token, &backend.url) {
-                let svc = self.create_authed_service(backend, token).await?;
-                svc.peer().list_all_prompts().await
-            } else {
-                let guard = backend.service.lock().await;
-                if let Some(ref service) = *guard {
-                    service.peer().list_all_prompts().await
-                } else {
-                    tracing::debug!(backend = %backend.name, "Skipping auth-deferred backend (no token)");
-                    continue;
-                }
-            };
-
-            match result {
-                Ok(prompts) => {
-                    backend.circuit_breaker.record_success().await;
-                    for mut prompt in prompts {
-                        prompt.name =
-                            Self::namespace(&backend.name, &prompt.name);
-                        all_prompts.push(prompt);
-                    }
-                }
-                Err(e) => {
-                    backend.circuit_breaker.record_failure().await;
-                    tracing::error!(backend = %backend.name, error = %e, "Failed to list prompts from backend");
-                }
-            }
-        }
-
-        Ok(all_prompts)
-    }
-
     /// Route a prompt get to the correct backend, with timeout.
     pub async fn get_prompt(
         &self,

@@ -58,8 +58,4 @@ impl SchemaValidator {
         })
     }
 
-    /// Clear compiled schemas (e.g., after cache invalidation).
-    pub fn clear(&self) {
-        self.compiled.clear();
-    }
 }

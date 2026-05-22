@@ -10,7 +10,6 @@ use crate::config::TenantConfig;
 #[derive(Debug, Clone)]
 pub struct Tenant {
     pub id: String,
-    pub name: String,
     pub allowed_backends: Vec<String>,
     pub config: TenantConfig,
 }
@@ -30,7 +29,6 @@ impl TenantRegistry {
         for (i, config) in configs.iter().enumerate() {
             tenants.push(Tenant {
                 id: config.id.clone(),
-                name: config.name.clone(),
                 allowed_backends: config.allowed_backends.clone(),
                 config: config.clone(),
             });
@@ -54,11 +52,6 @@ impl TenantRegistry {
             }
         }
         None
-    }
-
-    /// Check if any tenants are configured.
-    pub fn is_empty(&self) -> bool {
-        self.tenants.is_empty()
     }
 
     /// Get allowed backends for a tenant. Returns None if tenant has no restrictions.

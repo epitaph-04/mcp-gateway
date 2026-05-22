@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use dashmap::DashMap;
 use serde::Serialize;
 
-use crate::gateway::{GatewayMetrics, ToolMetric, collect_per_tool_metrics};
+use crate::gateway::{GatewayMetrics, collect_per_tool_metrics};
 
 const MAX_BUCKETS: usize = 60; // 60 minutes of history
 
