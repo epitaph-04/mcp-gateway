@@ -1,6 +1,7 @@
-import { createSignal, onMount, onCleanup } from "solid-js";
+import { createSignal, onMount, onCleanup, Show } from "solid-js";
 import type { DashboardData } from "./types";
 import TopBar from "./components/TopBar";
+import TabBar from "./components/TabBar";
 import StatsGrid from "./components/StatsGrid";
 import ToolMetricsTable from "./components/ToolMetricsTable";
 import BackendsTable from "./components/BackendsTable";
@@ -8,6 +9,7 @@ import RoutesTable from "./components/RoutesTable";
 import AuditTable from "./components/AuditTable";
 import AddBackendModal from "./components/AddBackendModal";
 import AddRouteModal from "./components/AddRouteModal";
+import SearchPlayground from "./components/SearchPlayground";
 
 const EMPTY: DashboardData = {
   total_backends: 0,
@@ -33,6 +35,7 @@ export default function App() {
   const [data, setData] = createSignal<DashboardData>(EMPTY);
   const [showBackendModal, setShowBackendModal] = createSignal(false);
   const [showRouteModal, setShowRouteModal] = createSignal(false);
+  const [activeTab, setActiveTab] = createSignal("overview");
 
   let es: EventSource | null = null;
 
@@ -48,7 +51,6 @@ export default function App() {
   }
 
   onMount(() => {
-    // Load initial data
     fetch("/api/status")
       .then((r) => r.json())
       .then((d) => setData(d))
@@ -61,19 +63,25 @@ export default function App() {
   return (
     <>
       <TopBar uptime_secs={data().uptime_secs} />
+      <TabBar active={activeTab()} onChange={setActiveTab} />
       <div class="container">
-        <StatsGrid data={data()} />
-        <ToolMetricsTable metrics={data().metrics.per_tool} />
-        <BackendsTable
-          backends={data().backends}
-          onAdd={() => setShowBackendModal(true)}
-        />
-        <RoutesTable
-          routes={data().routes}
-          dirty={data().routes_dirty}
-          onAdd={() => setShowRouteModal(true)}
-        />
-        <AuditTable events={data().audit.events} />
+        <Show when={activeTab() === "overview"}>
+          <StatsGrid data={data()} />
+          <ToolMetricsTable metrics={data().metrics.per_tool} />
+          <BackendsTable
+            backends={data().backends}
+            onAdd={() => setShowBackendModal(true)}
+          />
+          <RoutesTable
+            routes={data().routes}
+            dirty={data().routes_dirty}
+            onAdd={() => setShowRouteModal(true)}
+          />
+          <AuditTable events={data().audit.events} />
+        </Show>
+        <Show when={activeTab() === "search"}>
+          <SearchPlayground />
+        </Show>
       </div>
       <AddBackendModal
         open={showBackendModal()}
