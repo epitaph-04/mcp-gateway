@@ -159,6 +159,8 @@ pub fn router(state: DashboardState, static_dir: &str) -> Router {
         .route("/api/logs", get(api_logs))
         .route("/api/health-timeline", get(api_health_timeline))
         .route("/api/sessions", get(api_sessions))
+        .route("/api/config", get(api_config_get))
+        .route("/api/config", put(api_config_put))
         .fallback_service(ServeDir::new(static_dir))
         .with_state(state)
 }
@@ -683,4 +685,30 @@ async fn api_sessions(
         "oauth_clients": clients,
         "index_caches": caches,
     }))
+}
+
+async fn api_config_get(
+    State(state): State<DashboardState>,
+) -> axum::response::Response {
+    match tokio::fs::read_to_string(&state.config_path).await {
+        Ok(content) => (axum::http::StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "text/yaml")], content).into_response(),
+        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+async fn api_config_put(
+    State(state): State<DashboardState>,
+    body: String,
+) -> axum::response::Response {
+    // Validate YAML parses as a valid config
+    if let Err(e) = serde_yaml::from_str::<GatewayConfig>(&body) {
+        return (axum::http::StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({"error": format!("Invalid config: {}", e)}))).into_response();
+    }
+
+    // Write to disk (config watcher will pick up changes)
+    if let Err(e) = tokio::fs::write(&state.config_path, &body).await {
+        return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({"error": e.to_string()}))).into_response();
+    }
+
+    axum::Json(serde_json::json!({"status": "ok", "message": "Config saved. File watcher will apply changes."})).into_response()
 }
