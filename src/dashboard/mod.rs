@@ -1,3 +1,5 @@
+pub mod metrics_ts;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -49,6 +51,8 @@ pub struct DashboardState {
     pub oauth_server: Option<Arc<OAuthServer>>,
     /// Tool index for playground search.
     pub tool_index: Option<Arc<ToolIndex>>,
+    /// Time-series metrics buffer for analytics.
+    pub time_series: Arc<metrics_ts::MetricsTimeSeries>,
 }
 
 /// Request body for adding a route.

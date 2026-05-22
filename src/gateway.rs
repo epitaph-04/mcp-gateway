@@ -221,7 +221,7 @@ fn p99_histogram_ms(hv: &HistogramVec) -> f64 {
 }
 
 /// Collect per-(backend, tool) metrics from the label-indexed vectors.
-fn collect_per_tool_metrics(
+pub fn collect_per_tool_metrics(
     total: &IntCounterVec,
     success: &IntCounterVec,
     failure: &IntCounterVec,

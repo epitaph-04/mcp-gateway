@@ -317,6 +317,15 @@ async fn main() -> anyhow::Result<()> {
             token_blacklist: Arc::clone(&token_blacklist),
             oauth_server: oauth_server.clone(),
             tool_index: tool_index.clone(),
+            time_series: {
+                let ts = Arc::new(crate::dashboard::metrics_ts::MetricsTimeSeries::new());
+                crate::dashboard::metrics_ts::start_metrics_collection(
+                    Arc::clone(&metrics),
+                    Arc::clone(&ts),
+                    cancel.clone(),
+                );
+                ts
+            },
         };
         Some(dashboard::router(dashboard_state, &config.dashboard.static_dir))
     } else {
