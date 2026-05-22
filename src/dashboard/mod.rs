@@ -14,11 +14,13 @@ use tokio::sync::{broadcast, RwLock};
 use tokio_util::sync::CancellationToken;
 use tower_http::services::ServeDir;
 
+use crate::auth::oauth_server::OAuthServer;
 use crate::auth::revocation::TokenBlacklist;
 use crate::backend::BackendManager;
 use crate::config::{
     BackendConfig, CircuitBreakerConfig, GatewayConfig, RouteConfig, TransportConfig,
 };
+use crate::discovery::index::ToolIndex;
 use crate::gateway::GatewayMetrics;
 
 use crate::middleware::audit_buffer::AuditBuffer;
@@ -43,6 +45,10 @@ pub struct DashboardState {
     pub restart_requested: Arc<std::sync::atomic::AtomicBool>,
     /// Token blacklist for revocation.
     pub token_blacklist: Arc<TokenBlacklist>,
+    /// OAuth server for token validation in playground.
+    pub oauth_server: Option<Arc<OAuthServer>>,
+    /// Tool index for playground search.
+    pub tool_index: Option<Arc<ToolIndex>>,
 }
 
 /// Request body for adding a route.
@@ -136,6 +142,8 @@ pub fn router(state: DashboardState, static_dir: &str) -> Router {
         .route("/api/routes/{*path}", delete(api_delete_route))
         .route("/api/restart", post(api_restart))
         .route("/api/tokens/revoke", post(api_revoke_token))
+        .route("/api/playground/search", post(api_playground_search))
+        .route("/api/playground/execute", post(api_playground_execute))
         .fallback_service(ServeDir::new(static_dir))
         .with_state(state)
 }
@@ -496,4 +504,91 @@ async fn persist_config(state: &DashboardState) -> anyhow::Result<()> {
     config.routes = state.routes.read().await.clone();
     crate::config::save_config(path, &config)?;
     Ok(())
+}
+
+// ── Playground endpoints ──
+
+#[derive(Debug, Deserialize)]
+struct PlaygroundSearchRequest {
+    query: String,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlaygroundExecuteRequest {
+    name: String,
+    arguments: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+fn extract_bearer(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .map(|t| t.to_string())
+}
+
+async fn api_playground_search(
+    State(state): State<DashboardState>,
+    headers: axum::http::HeaderMap,
+    axum::Json(req): axum::Json<PlaygroundSearchRequest>,
+) -> axum::response::Response {
+    let token = match extract_bearer(&headers) {
+        Some(t) => t,
+        None => return (axum::http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error": "unauthorized"}))).into_response(),
+    };
+
+    let user = match state.oauth_server.as_ref().and_then(|s| s.validate_jwt(&token).ok()) {
+        Some((sub, _email, _scopes)) => sub,
+        None => return (axum::http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error": "invalid token"}))).into_response(),
+    };
+
+    let index = match state.tool_index.as_ref() {
+        Some(i) => i,
+        None => return (axum::http::StatusCode::SERVICE_UNAVAILABLE, axum::Json(serde_json::json!({"error": "tool index not available"}))).into_response(),
+    };
+
+    let start = std::time::Instant::now();
+
+    if !index.has_valid_cache(&user) {
+        if let Ok(tools) = state.backend_manager.list_tools_filtered(Some(&token), None).await {
+            let _ = index.rebuild_user(&user, tools).await;
+        }
+    }
+
+    match index.search(&user, &req.query, req.limit, None).await {
+        Ok(results) => {
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            axum::Json(serde_json::json!({"results": results, "elapsed_ms": elapsed_ms})).into_response()
+        }
+        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+async fn api_playground_execute(
+    State(state): State<DashboardState>,
+    headers: axum::http::HeaderMap,
+    axum::Json(req): axum::Json<PlaygroundExecuteRequest>,
+) -> axum::response::Response {
+    let token = match extract_bearer(&headers) {
+        Some(t) => t,
+        None => return (axum::http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error": "unauthorized"}))).into_response(),
+    };
+
+    if state.oauth_server.as_ref().and_then(|s| s.validate_jwt(&token).ok()).is_none() {
+        return (axum::http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error": "invalid token"}))).into_response();
+    }
+
+    let start = std::time::Instant::now();
+    match state.backend_manager.call_tool(&req.name, req.arguments, Some(&token)).await {
+        Ok(result) => {
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            let content = serde_json::to_value(&result).unwrap_or_default();
+            axum::Json(serde_json::json!({"result": content, "elapsed_ms": elapsed_ms})).into_response()
+        }
+        Err(e) => {
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            (axum::http::StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({"error": e.to_string(), "elapsed_ms": elapsed_ms}))).into_response()
+        }
+    }
 }

@@ -315,6 +315,8 @@ async fn main() -> anyhow::Result<()> {
             cancel: cancel.clone(),
             restart_requested: Arc::clone(&restart_requested),
             token_blacklist: Arc::clone(&token_blacklist),
+            oauth_server: oauth_server.clone(),
+            tool_index: tool_index.clone(),
         };
         Some(dashboard::router(dashboard_state, &config.dashboard.static_dir))
     } else {
