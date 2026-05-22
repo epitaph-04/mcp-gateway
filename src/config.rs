@@ -10,6 +10,9 @@ pub struct RouteConfig {
     pub backends: Vec<String>,
     #[serde(default)]
     pub description: Option<String>,
+    /// Per-route tool discovery mode. Overrides global `tool_discovery.mode` if set.
+    #[serde(default)]
+    pub tool_mode: Option<ToolDiscoveryMode>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]

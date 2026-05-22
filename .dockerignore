@@ -1,0 +1,7 @@
+target
+.git
+.idea
+.DS_Store
+.fastembed_cache
+dashboard-ui/node_modules
+Dockerfile

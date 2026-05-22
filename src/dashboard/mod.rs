@@ -416,6 +416,7 @@ async fn api_add_route(
         path: request.path.clone(),
         backends: request.backends,
         description: request.description,
+        tool_mode: None,
     };
 
     {

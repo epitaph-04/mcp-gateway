@@ -258,7 +258,7 @@ async fn main() -> anyhow::Result<()> {
             metrics: Arc::clone(&metrics),
             audit_buffer: Arc::clone(&audit_buffer),
             tool_index: tool_index.clone(),
-            discovery_mode: config.tool_discovery.mode.clone(),
+            discovery_mode: route.tool_mode.clone().unwrap_or_else(|| config.tool_discovery.mode.clone()),
             route_backends: Some(route.backends.clone()),
             policy_engine: policy_engine.clone(),
             schema_validator: schema_validator.clone(),
