@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Form;
 use axum::Json;
-use rmcp::transport::auth::{AuthorizationMetadata, ClientRegistrationRequest, ClientRegistrationResponse};
+use rmcp::transport::auth::{AuthorizationMetadata, ClientRegistrationRequest};
 use serde::Deserialize;
 
 use super::oauth_server::OAuthServer;
@@ -85,13 +85,11 @@ pub async fn register_handler(
         "Registered new OAuth client"
     );
 
-    let resp = ClientRegistrationResponse {
-        client_id: client.client_id,
-        client_secret: None,
-        client_name: Some(client.client_name),
-        redirect_uris: client.redirect_uris,
-        additional_fields: HashMap::new(),
-    };
+    let resp = serde_json::json!({
+        "client_id": client.client_id,
+        "client_name": client.client_name,
+        "redirect_uris": client.redirect_uris,
+    });
 
     (StatusCode::CREATED, Json(resp)).into_response()
 }

@@ -50,7 +50,8 @@ async fn main() -> anyhow::Result<()> {
     let config = config::load_config(std::path::Path::new(&cli.config))?;
 
     // Initialize logging (with optional OpenTelemetry)
-    init_logging(&config.logging, &config.tracing);
+    let log_buffer = Arc::new(crate::dashboard::log_buffer::LogBuffer::new());
+    init_logging(&config.logging, &config.tracing, Arc::clone(&log_buffer));
 
     tracing::info!("Starting MCP Gateway v{}", env!("CARGO_PKG_VERSION"));
 
@@ -326,6 +327,7 @@ async fn main() -> anyhow::Result<()> {
                 );
                 ts
             },
+            log_buffer: Arc::clone(&log_buffer),
         };
         Some(dashboard::router(dashboard_state, &config.dashboard.static_dir))
     } else {
@@ -568,9 +570,11 @@ fn build_rustls_config(tls_config: &config::TlsConfig) -> anyhow::Result<rustls:
 /// Initialize tracing/logging based on configuration.
 /// When the `otlp` feature is enabled and `tracing.enabled` is true,
 /// an OpenTelemetry layer is added that exports spans via OTLP/gRPC.
-fn init_logging(logging: &config::LoggingConfig, _tracing_cfg: &config::TracingConfig) {
+fn init_logging(logging: &config::LoggingConfig, _tracing_cfg: &config::TracingConfig, log_buffer: Arc<crate::dashboard::log_buffer::LogBuffer>) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&logging.level));
+
+    let capture_layer = crate::dashboard::log_buffer::LogCaptureLayer::new(log_buffer);
 
     // Try to set up OpenTelemetry if feature is enabled
     #[cfg(feature = "otlp")]
@@ -609,17 +613,25 @@ fn init_logging(logging: &config::LoggingConfig, _tracing_cfg: &config::TracingC
     }
 
     // Standard logging without OTel
-    match logging.format.as_str() {
-        "json" => {
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .json()
-                .init();
-        }
-        _ => {
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .init();
+    {
+        use tracing_subscriber::layer::SubscriberExt;
+        match logging.format.as_str() {
+            "json" => {
+                let subscriber = tracing_subscriber::registry()
+                    .with(filter)
+                    .with(tracing_subscriber::fmt::layer().json())
+                    .with(capture_layer);
+                tracing::subscriber::set_global_default(subscriber)
+                    .expect("Failed to set global subscriber");
+            }
+            _ => {
+                let subscriber = tracing_subscriber::registry()
+                    .with(filter)
+                    .with(tracing_subscriber::fmt::layer())
+                    .with(capture_layer);
+                tracing::subscriber::set_global_default(subscriber)
+                    .expect("Failed to set global subscriber");
+            }
         }
     }
 }

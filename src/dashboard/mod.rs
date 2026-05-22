@@ -1,4 +1,5 @@
 pub mod metrics_ts;
+pub mod log_buffer;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -53,6 +54,8 @@ pub struct DashboardState {
     pub tool_index: Option<Arc<ToolIndex>>,
     /// Time-series metrics buffer for analytics.
     pub time_series: Arc<metrics_ts::MetricsTimeSeries>,
+    /// Log buffer for log viewer.
+    pub log_buffer: Arc<log_buffer::LogBuffer>,
 }
 
 /// Request body for adding a route.
@@ -150,6 +153,7 @@ pub fn router(state: DashboardState, static_dir: &str) -> Router {
         .route("/api/playground/execute", post(api_playground_execute))
         .route("/api/playground/tools", get(api_playground_tools))
         .route("/api/analytics", get(api_analytics))
+        .route("/api/logs", get(api_logs))
         .fallback_service(ServeDir::new(static_dir))
         .with_state(state)
 }
@@ -639,5 +643,13 @@ async fn api_analytics(
 ) -> axum::Json<serde_json::Value> {
     axum::Json(serde_json::json!({
         "series": state.time_series.get_all()
+    }))
+}
+
+async fn api_logs(
+    State(state): State<DashboardState>,
+) -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "entries": state.log_buffer.get_all()
     }))
 }
