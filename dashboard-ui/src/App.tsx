@@ -11,6 +11,7 @@ import AddBackendModal from "./components/AddBackendModal";
 import AddRouteModal from "./components/AddRouteModal";
 import SearchPlayground from "./components/SearchPlayground";
 import ToolExplorer from "./components/ToolExplorer";
+import UsageAnalytics from "./components/UsageAnalytics";
 
 const EMPTY: DashboardData = {
   total_backends: 0,
@@ -85,6 +86,9 @@ export default function App() {
         </Show>
         <Show when={activeTab() === "tools"}>
           <ToolExplorer metrics={data().metrics.per_tool} />
+        </Show>
+        <Show when={activeTab() === "analytics"}>
+          <UsageAnalytics />
         </Show>
       </div>
       <AddBackendModal

@@ -510,3 +510,18 @@ code {
 .explorer-schema-title { font-size: 11px; font-weight: 600; text-transform: uppercase; color: var(--text-muted); margin-bottom: 6px; }
 .explorer-param { font-size: 12px; padding: 3px 0; }
 .explorer-param-name { font-family: monospace; font-weight: 500; }
+
+/* ── Analytics ── */
+.analytics { display: flex; flex-direction: column; gap: 16px; }
+.analytics-subtitle { font-size: 11px; color: var(--text-muted); font-weight: 400; }
+.analytics-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.analytics-table th {
+    text-align: left; padding: 8px 12px; font-size: 11px; font-weight: 600;
+    text-transform: uppercase; color: var(--text-muted); border-bottom: 1px solid var(--border);
+}
+.analytics-table td { padding: 8px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+.analytics-table tr:hover td { background: var(--surface-2); }
+.analytics-tool-name { font-family: monospace; font-weight: 500; }
+.analytics-backend { color: var(--text-dim); }
+.analytics-error-count { color: var(--red); font-weight: 600; }
+.sparkline { display: block; }
