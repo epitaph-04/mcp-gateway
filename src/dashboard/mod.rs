@@ -149,6 +149,7 @@ pub fn router(state: DashboardState, static_dir: &str) -> Router {
         .route("/api/playground/search", post(api_playground_search))
         .route("/api/playground/execute", post(api_playground_execute))
         .route("/api/playground/tools", get(api_playground_tools))
+        .route("/api/analytics", get(api_analytics))
         .fallback_service(ServeDir::new(static_dir))
         .with_state(state)
 }
@@ -631,4 +632,12 @@ async fn api_playground_execute(
             (axum::http::StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({"error": e.to_string(), "elapsed_ms": elapsed_ms}))).into_response()
         }
     }
+}
+
+async fn api_analytics(
+    State(state): State<DashboardState>,
+) -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "series": state.time_series.get_all()
+    }))
 }
