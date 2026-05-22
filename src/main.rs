@@ -328,6 +328,15 @@ async fn main() -> anyhow::Result<()> {
                 ts
             },
             log_buffer: Arc::clone(&log_buffer),
+            health_timeline: {
+                let ht = Arc::new(crate::dashboard::health_timeline::HealthTimeline::new());
+                crate::dashboard::health_timeline::start_health_polling(
+                    Arc::clone(&backend_manager),
+                    Arc::clone(&ht),
+                    cancel.clone(),
+                );
+                ht
+            },
         };
         Some(dashboard::router(dashboard_state, &config.dashboard.static_dir))
     } else {

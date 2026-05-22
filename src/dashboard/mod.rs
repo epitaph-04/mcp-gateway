@@ -1,5 +1,6 @@
 pub mod metrics_ts;
 pub mod log_buffer;
+pub mod health_timeline;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -56,6 +57,8 @@ pub struct DashboardState {
     pub time_series: Arc<metrics_ts::MetricsTimeSeries>,
     /// Log buffer for log viewer.
     pub log_buffer: Arc<log_buffer::LogBuffer>,
+    /// Health timeline for circuit breaker history.
+    pub health_timeline: Arc<health_timeline::HealthTimeline>,
 }
 
 /// Request body for adding a route.
@@ -154,6 +157,7 @@ pub fn router(state: DashboardState, static_dir: &str) -> Router {
         .route("/api/playground/tools", get(api_playground_tools))
         .route("/api/analytics", get(api_analytics))
         .route("/api/logs", get(api_logs))
+        .route("/api/health-timeline", get(api_health_timeline))
         .fallback_service(ServeDir::new(static_dir))
         .with_state(state)
 }
@@ -651,5 +655,14 @@ async fn api_logs(
 ) -> axum::Json<serde_json::Value> {
     axum::Json(serde_json::json!({
         "entries": state.log_buffer.get_all()
+    }))
+}
+
+async fn api_health_timeline(
+    State(state): State<DashboardState>,
+) -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "events": state.health_timeline.get_all(),
+        "current": state.health_timeline.get_current_states(),
     }))
 }

@@ -340,6 +340,11 @@ impl BackendManager {
             .collect()
     }
 
+    /// Iterate over connected backends (for health polling).
+    pub fn backends_iter(&self) -> dashmap::iter::Iter<'_, String, Arc<BackendConnection>> {
+        self.backends.iter()
+    }
+
     /// Send cache invalidation signals for tools, resources, and prompts.
     pub fn invalidate_all_caches(&self) {
         let _ = self
