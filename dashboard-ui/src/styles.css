@@ -577,3 +577,18 @@ code {
 .session-table td { padding: 8px 12px; border-bottom: 1px solid var(--border); }
 .session-table tr:hover td { background: var(--surface-2); }
 .session-mono { font-family: monospace; font-size: 12px; }
+
+/* ── Config Editor ── */
+.config-editor { display: flex; flex-direction: column; gap: 12px; }
+.config-header { display: flex; align-items: center; justify-content: space-between; }
+.config-actions { display: flex; gap: 8px; }
+.config-textarea {
+    width: 100%; min-height: 500px; background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 14px; color: var(--text); font-family: monospace;
+    font-size: 13px; line-height: 1.6; resize: vertical; tab-size: 2;
+}
+.config-textarea:focus { outline: none; border-color: var(--accent); }
+.config-success {
+    padding: 10px 14px; background: var(--green-dim); border: 1px solid var(--green);
+    border-radius: var(--radius-sm); color: var(--green); font-size: 13px;
+}

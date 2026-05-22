@@ -15,6 +15,7 @@ import UsageAnalytics from "./components/UsageAnalytics";
 import LogViewer from "./components/LogViewer";
 import HealthTimeline from "./components/HealthTimeline";
 import SessionViewer from "./components/SessionViewer";
+import ConfigEditor from "./components/ConfigEditor";
 
 const EMPTY: DashboardData = {
   total_backends: 0,
@@ -101,6 +102,9 @@ export default function App() {
         </Show>
         <Show when={activeTab() === "sessions"}>
           <SessionViewer />
+        </Show>
+        <Show when={activeTab() === "config"}>
+          <ConfigEditor />
         </Show>
       </div>
       <AddBackendModal
