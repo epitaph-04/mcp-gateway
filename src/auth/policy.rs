@@ -147,6 +147,7 @@ mod tests {
             email: None,
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
             roles: roles.iter().map(|r| r.to_string()).collect(),
+            claims: std::collections::HashMap::new(),
             token: None,
         }
     }

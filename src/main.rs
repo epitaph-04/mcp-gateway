@@ -214,11 +214,10 @@ async fn main() -> anyhow::Result<()> {
         quota_tracker: quota_tracker.clone(),
     };
 
-    let streamable_http_config = StreamableHttpServerConfig {
-        stateful_mode: false,
-        cancellation_token: cancel.clone(),
-        ..Default::default()
-    };
+    let streamable_http_config = StreamableHttpServerConfig::default()
+        .with_stateful_mode(false)
+        .with_cancellation_token(cancel.clone())
+        .disable_allowed_hosts();
 
     let mcp_service = StreamableHttpService::new(
         move || Ok(gateway_handler.clone()),
@@ -266,11 +265,10 @@ async fn main() -> anyhow::Result<()> {
             quota_tracker: quota_tracker.clone(),
         };
 
-        let route_config = StreamableHttpServerConfig {
-            stateful_mode: false,
-            cancellation_token: cancel.clone(),
-            ..Default::default()
-        };
+        let route_config = StreamableHttpServerConfig::default()
+            .with_stateful_mode(false)
+            .with_cancellation_token(cancel.clone())
+            .disable_allowed_hosts();
 
         let route_service = StreamableHttpService::new(
             move || Ok(route_handler.clone()),

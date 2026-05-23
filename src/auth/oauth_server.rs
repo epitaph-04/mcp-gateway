@@ -92,6 +92,9 @@ struct JwtClaims {
     /// Space-separated scope string (some providers use this)
     #[serde(default)]
     scope: Option<String>,
+    /// All other claims captured for tenant resolution.
+    #[serde(flatten)]
+    extra: std::collections::HashMap<String, serde_json::Value>,
 }
 
 /// The OAuth2 proxy server that delegates to an upstream OIDC provider.
@@ -418,7 +421,7 @@ impl OAuthServer {
 
     /// Validate a JWT access token using the upstream's JWKS.
     /// Returns (subject, scopes) on success.
-    pub fn validate_jwt(&self, token: &str) -> Result<(String, Option<String>, Vec<String>), String> {
+    pub fn validate_jwt(&self, token: &str) -> Result<(String, Option<String>, Vec<String>, std::collections::HashMap<String, String>), String> {
         // Decode header to get kid
         let header =
             decode_header(token).map_err(|e| format!("Invalid JWT header: {}", e))?;
@@ -463,7 +466,20 @@ impl OAuthServer {
             vec![]
         };
 
-        Ok((claims.sub, claims.email, scopes))
+        // Flatten extra claims to string values for tenant resolution
+        let mut flat_claims = std::collections::HashMap::new();
+        flat_claims.insert("sub".to_string(), claims.sub.clone());
+        if let Some(ref email) = claims.email {
+            flat_claims.insert("email".to_string(), email.clone());
+        }
+        for (k, v) in &claims.extra {
+            match v {
+                serde_json::Value::String(s) => { flat_claims.insert(k.clone(), s.clone()); }
+                other => { flat_claims.insert(k.clone(), other.to_string()); }
+            }
+        }
+
+        Ok((claims.sub, claims.email, scopes, flat_claims))
     }
 
     /// Return the redirect URI for the gateway→upstream leg.
@@ -562,9 +578,7 @@ impl OAuthServer {
 
 /// Generate a PKCE code_verifier and code_challenge (S256) pair.
 fn generate_pkce_pair() -> (String, String) {
-    use rand::Rng;
-    let mut rng = rand::rng();
-    let bytes: Vec<u8> = (0..32).map(|_| rng.random::<u8>()).collect();
+    let bytes: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
     let verifier = URL_SAFE_NO_PAD.encode(&bytes);
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     (verifier, challenge)

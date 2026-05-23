@@ -44,12 +44,13 @@ pub async fn oauth_bearer_middleware(
     }
 
     match state.oauth_server.validate_jwt(&token) {
-        Ok((subject, email, scopes)) => {
+        Ok((subject, email, scopes, claims)) => {
             request.extensions_mut().insert(AuthenticatedUser {
                 subject,
                 email,
                 scopes,
                 roles: Vec::new(),
+                claims,
                 token: Some(token),
             });
             next.run(request).await

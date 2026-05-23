@@ -630,9 +630,9 @@ impl rmcp::ServerHandler for GatewayHandler {
                 .to_string()
         };
 
-        ServerInfo {
-            protocol_version: ProtocolVersion::default(),
-            capabilities: ServerCapabilities::builder()
+        serde_json::from_value(serde_json::json!({
+            "protocolVersion": ProtocolVersion::default(),
+            "capabilities": ServerCapabilities::builder()
                 .enable_tools()
                 .enable_tool_list_changed()
                 .enable_resources()
@@ -641,16 +641,14 @@ impl rmcp::ServerHandler for GatewayHandler {
                 .enable_prompts_list_changed()
                 .enable_logging()
                 .build(),
-            server_info: Implementation {
-                name: "mcp-gateway".to_string(),
-                title: Some("MCP Gateway".to_string()),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                description: Some("Aggregating MCP Gateway".to_string()),
-                icons: None,
-                website_url: None,
+            "serverInfo": {
+                "name": "mcp-gateway",
+                "title": "MCP Gateway",
+                "version": env!("CARGO_PKG_VERSION"),
+                "description": "Aggregating MCP Gateway",
             },
-            instructions: Some(instructions),
-        }
+            "instructions": instructions,
+        })).expect("valid ServerInfo")
     }
 
     fn list_tools(

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Query, State};
@@ -6,8 +5,23 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Form;
 use axum::Json;
-use rmcp::transport::auth::{AuthorizationMetadata, ClientRegistrationRequest};
+use rmcp::transport::auth::AuthorizationMetadata;
 use serde::Deserialize;
+
+/// Local definition — rmcp 1.7 made this type private.
+#[derive(Debug, Deserialize)]
+pub struct ClientRegistrationRequest {
+    #[serde(default)]
+    pub client_name: Option<String>,
+    #[serde(default)]
+    pub redirect_uris: Vec<String>,
+    #[serde(default)]
+    pub grant_types: Vec<String>,
+    #[serde(default)]
+    pub response_types: Vec<String>,
+    #[serde(default)]
+    pub token_endpoint_auth_method: Option<String>,
+}
 
 use super::oauth_server::OAuthServer;
 
@@ -27,30 +41,17 @@ pub async fn resource_metadata_handler(
 pub async fn metadata_handler(
     State(server): State<Arc<OAuthServer>>,
 ) -> Json<AuthorizationMetadata> {
-    let mut additional_fields = HashMap::new();
-    additional_fields.insert(
-        "grant_types_supported".to_string(),
-        serde_json::json!(["authorization_code", "refresh_token"]),
-    );
-    additional_fields.insert(
-        "token_endpoint_auth_methods_supported".to_string(),
-        serde_json::json!(["none"]),
-    );
-    additional_fields.insert(
-        "code_challenge_methods_supported".to_string(),
-        serde_json::json!(["S256"]),
-    );
-
-    let metadata = AuthorizationMetadata {
-        issuer: Some(server.issuer.clone()),
-        authorization_endpoint: format!("{}/oauth/authorize", server.issuer),
-        token_endpoint: format!("{}/oauth/token", server.issuer),
-        registration_endpoint: Some(format!("{}/oauth/register", server.issuer)),
-        scopes_supported: Some(server.config.scopes_supported.clone()),
-        response_types_supported: Some(vec!["code".to_string()]),
-        jwks_uri: None,
-        additional_fields,
-    };
+    let metadata: AuthorizationMetadata = serde_json::from_value(serde_json::json!({
+        "issuer": server.issuer,
+        "authorization_endpoint": format!("{}/oauth/authorize", server.issuer),
+        "token_endpoint": format!("{}/oauth/token", server.issuer),
+        "registration_endpoint": format!("{}/oauth/register", server.issuer),
+        "scopes_supported": server.config.scopes_supported,
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "code_challenge_methods_supported": ["S256"],
+    })).expect("valid AuthorizationMetadata");
 
     Json(metadata)
 }
@@ -72,11 +73,11 @@ pub async fn register_handler(
     }
 
     let client = server.register_client(
-        req.client_name.clone(),
+        req.client_name.clone().unwrap_or_default(),
         req.redirect_uris.clone(),
         Some(req.grant_types.clone()),
         Some(req.response_types.clone()),
-        Some(req.token_endpoint_auth_method.clone()),
+        req.token_endpoint_auth_method.clone(),
     );
 
     tracing::info!(

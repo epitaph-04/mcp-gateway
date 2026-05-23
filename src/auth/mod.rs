@@ -14,6 +14,9 @@ pub struct AuthenticatedUser {
     pub email: Option<String>,
     pub scopes: Vec<String>,
     pub roles: Vec<String>,
+    /// All JWT claims as a flat string map for tenant resolution.
+    #[serde(default)]
+    pub claims: std::collections::HashMap<String, String>,
     /// The raw JWT access token, for forwarding to downstream backends.
     #[serde(skip)]
     pub token: Option<String>,

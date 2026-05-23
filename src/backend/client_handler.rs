@@ -18,19 +18,14 @@ pub struct BackendClientHandler {
 
 impl rmcp::ClientHandler for BackendClientHandler {
     fn get_info(&self) -> ClientInfo {
-        ClientInfo {
-            meta: None,
-            protocol_version: ProtocolVersion::default(),
-            capabilities: ClientCapabilities::default(),
-            client_info: Implementation {
-                name: "mcp-gateway".to_string(),
-                title: None,
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                description: None,
-                icons: None,
-                website_url: None,
-            },
-        }
+        serde_json::from_value(serde_json::json!({
+            "protocolVersion": ProtocolVersion::default(),
+            "capabilities": {},
+            "clientInfo": {
+                "name": "mcp-gateway",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        })).expect("valid ClientInfo")
     }
 
     fn on_tool_list_changed(

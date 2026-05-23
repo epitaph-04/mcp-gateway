@@ -563,7 +563,7 @@ async fn api_playground_search(
     };
 
     let user = match state.oauth_server.as_ref().and_then(|s| s.validate_jwt(&token).ok()) {
-        Some((sub, _email, _scopes)) => sub,
+        Some((sub, _email, _scopes, _claims)) => sub,
         None => return (axum::http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error": "invalid token"}))).into_response(),
     };
 

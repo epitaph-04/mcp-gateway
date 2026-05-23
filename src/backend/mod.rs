@@ -440,12 +440,10 @@ impl BackendManager {
                 }
             }
 
-            let params = CallToolRequestParams {
-                meta: None,
-                name: Cow::Owned(tool_name.to_string()),
-                arguments: arguments.clone(),
-                task: None,
-            };
+            let params: CallToolRequestParams = serde_json::from_value(serde_json::json!({
+                "name": tool_name,
+                "arguments": arguments.clone(),
+            })).expect("valid CallToolRequestParams");
 
             let start = std::time::Instant::now();
             let result = {
@@ -518,10 +516,9 @@ impl BackendManager {
             return Err(GatewayError::BackendUnhealthy(backend.name.clone()));
         }
 
-        let params = ReadResourceRequestParams {
-            meta: None,
-            uri: original_uri.to_string(),
-        };
+        let params: ReadResourceRequestParams = serde_json::from_value(serde_json::json!({
+            "uri": original_uri,
+        })).expect("valid ReadResourceRequestParams");
 
         let start = std::time::Instant::now();
         let result = {
@@ -574,11 +571,10 @@ impl BackendManager {
             return Err(GatewayError::BackendUnhealthy(backend.name.clone()));
         }
 
-        let params = GetPromptRequestParams {
-            meta: None,
-            name: prompt_name.to_string(),
-            arguments,
-        };
+        let params: GetPromptRequestParams = serde_json::from_value(serde_json::json!({
+            "name": prompt_name,
+            "arguments": arguments,
+        })).expect("valid GetPromptRequestParams");
 
         let start = std::time::Instant::now();
         let result = {
