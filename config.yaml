@@ -21,29 +21,47 @@ oauth_server:
     audience: api://default
     redirect_uri: http://localhost:8051/auth/callback
   scopes_supported:
-  - mcp:read
-  - mcp:write
+    - mcp:read
+    - mcp:write
   auth_code_ttl_secs: 120
   cleanup_interval_secs: 300
 backends:
-- name: cf-mcp
-  transport:
-    type: http
-    url: http://cf-mcp:8080/mcp
-  health_check_interval_secs: 30
-  circuit_breaker:
-    failure_threshold: 5
-    recovery_timeout_secs: 30
-  timeout_secs: 30
-  retry:
-    max_retries: 2
-    initial_backoff_ms: 100
-    max_backoff_ms: 5000
+  - name: cf-mcp
+    transport:
+      type: http
+      url: http://cf-mcp:8080/mcp
+    health_check_interval_secs: 30
+    circuit_breaker:
+      failure_threshold: 5
+      recovery_timeout_secs: 30
+    timeout_secs: 30
+    retry:
+      max_retries: 2
+      initial_backoff_ms: 100
+      max_backoff_ms: 5000
+  - name: cf-mcp-go
+    transport:
+      type: http
+      url: http://cf-mcp-go:8081/mcp
+    health_check_interval_secs: 30
+    circuit_breaker:
+      failure_threshold: 5
+      recovery_timeout_secs: 30
+    timeout_secs: 30
+    retry:
+      max_retries: 2
+      initial_backoff_ms: 100
+      max_backoff_ms: 5000
 routes:
-- path: /mcp/n1
-  backends:
-  - cf-mcp
-  description: null
+  - path: /n1/mcp
+    backends:
+      - cf-mcp
+    description: null
+  - path: /n2/mcp
+    backends:
+      - cf-mcp-go
+    description: null
+    tool_mode: semantic
 rate_limit:
   per_client:
     requests_per_second: 10
@@ -63,7 +81,7 @@ dashboard:
   static_dir: public
 tool_discovery:
   enabled: true
-  mode: semantic
+  mode: all
   model: bge-base-en-v1.5
   default_limit: 3
   min_score: 0.3

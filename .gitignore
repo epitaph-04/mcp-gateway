@@ -23,3 +23,5 @@ target
 */node_modules
 public
 .fastembed_cache
+deployment
+.superpowers

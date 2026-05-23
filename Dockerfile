@@ -3,7 +3,7 @@ WORKDIR /app
 COPY dashboard-ui ./dashboard-ui
 WORKDIR /app/dashboard-ui
 RUN bun install
-RUN bun run build
+RUN bun run build --emptyOutDir
 
 FROM rust:1.95 AS builder
 WORKDIR /app
