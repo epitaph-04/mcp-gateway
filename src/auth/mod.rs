@@ -3,7 +3,6 @@ pub mod oauth_handlers;
 pub mod oauth_middleware;
 pub mod oauth_server;
 pub mod policy;
-pub mod revocation;
 
 use serde::{Deserialize, Serialize};
 

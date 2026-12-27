@@ -1,15 +1,10 @@
-FROM oven/bun:1.3 AS fr-builder
-WORKDIR /app
-COPY dashboard-ui ./dashboard-ui
-WORKDIR /app/dashboard-ui
-RUN bun install
-RUN bun run build --emptyOutDir
-
-FROM rust:1.95 AS builder
+FROM rust:1.100-trixie AS builder
+# Bundles the dashboard assets; keep in step with the `topcoat` version in Cargo.toml.
+RUN cargo install topcoat-cli --version 0.12.1 --locked
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-RUN cargo build --release
+RUN cargo build --release --locked && topcoat asset bundle --release
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -17,7 +12,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=builder /app/target/release/mcp-gateway ./mcp-gateway
+# The dashboard loads its assets from `assets/` next to the binary.
+COPY --from=builder /app/target/release/assets ./assets
 COPY config.yaml ./
-COPY --from=fr-builder /app/public ./public
 EXPOSE 8051
 ENTRYPOINT ["./mcp-gateway"]

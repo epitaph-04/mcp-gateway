@@ -592,3 +592,9 @@ code {
     padding: 10px 14px; background: var(--green-dim); border: 1px solid var(--green);
     border-radius: var(--radius-sm); color: var(--green); font-size: 13px;
 }
+
+/* ── Log auto-scroll: a reversed flex column keeps the view pinned to the newest entry ── */
+.log-container.follow { display: flex; flex-direction: column-reverse; }
+
+/* Elements toggled with `hidden` must stay hidden despite a `display` above. */
+[hidden] { display: none !important; }

@@ -78,7 +78,6 @@ logging:
   format: json
 dashboard:
   enabled: true
-  static_dir: public
 tool_discovery:
   enabled: true
   mode: all

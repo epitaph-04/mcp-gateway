@@ -1,3 +1,6 @@
+// Nested `view!` types are deep; the compiler needs more room to prove them `Send`.
+#![recursion_limit = "512"]
+
 mod auth;
 mod backend;
 mod config;
@@ -50,7 +53,7 @@ async fn main() -> anyhow::Result<()> {
     let config = config::load_config(std::path::Path::new(&cli.config))?;
 
     // Initialize logging (with optional OpenTelemetry)
-    let log_buffer = Arc::new(crate::dashboard::log_buffer::LogBuffer::new());
+    let log_buffer = Arc::new(crate::dashboard::collectors::log_buffer::LogBuffer::new());
     init_logging(&config.logging, &config.tracing, Arc::clone(&log_buffer));
 
     tracing::info!("Starting MCP Gateway v{}", env!("CARGO_PKG_VERSION"));
@@ -182,20 +185,9 @@ async fn main() -> anyhow::Result<()> {
         (None, None)
     };
 
-    // Set up token blacklist
-    let token_blacklist = Arc::new(auth::revocation::TokenBlacklist::new(
-        std::time::Duration::from_secs(86400),
-    ));
-    auth::revocation::TokenBlacklist::start_cleanup_task(
-        Arc::clone(&token_blacklist),
-        std::time::Duration::from_secs(300),
-        cancel.clone(),
-    );
-
-    // Build auth state for middleware (combines OAuth server + token blacklist)
+    // Build auth state for middleware
     let auth_state = oauth_server.as_ref().map(|srv| AuthState {
         oauth_server: Arc::clone(srv),
-        token_blacklist: Arc::clone(&token_blacklist),
     });
 
     // Create the default MCP StreamableHttpService (serves all backends)
@@ -313,12 +305,11 @@ async fn main() -> anyhow::Result<()> {
             routes_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel: cancel.clone(),
             restart_requested: Arc::clone(&restart_requested),
-            token_blacklist: Arc::clone(&token_blacklist),
             oauth_server: oauth_server.clone(),
             tool_index: tool_index.clone(),
             time_series: {
-                let ts = Arc::new(crate::dashboard::metrics_ts::MetricsTimeSeries::new());
-                crate::dashboard::metrics_ts::start_metrics_collection(
+                let ts = Arc::new(crate::dashboard::collectors::metrics_ts::MetricsTimeSeries::new());
+                crate::dashboard::collectors::metrics_ts::start_metrics_collection(
                     Arc::clone(&metrics),
                     Arc::clone(&ts),
                     cancel.clone(),
@@ -327,8 +318,8 @@ async fn main() -> anyhow::Result<()> {
             },
             log_buffer: Arc::clone(&log_buffer),
             health_timeline: {
-                let ht = Arc::new(crate::dashboard::health_timeline::HealthTimeline::new());
-                crate::dashboard::health_timeline::start_health_polling(
+                let ht = Arc::new(crate::dashboard::collectors::health_timeline::HealthTimeline::new());
+                crate::dashboard::collectors::health_timeline::start_health_polling(
                     Arc::clone(&backend_manager),
                     Arc::clone(&ht),
                     cancel.clone(),
@@ -336,7 +327,7 @@ async fn main() -> anyhow::Result<()> {
                 ht
             },
         };
-        Some(dashboard::router(dashboard_state, &config.dashboard.static_dir))
+        Some(dashboard::router(dashboard_state))
     } else {
         None
     };
@@ -577,11 +568,11 @@ fn build_rustls_config(tls_config: &config::TlsConfig) -> anyhow::Result<rustls:
 /// Initialize tracing/logging based on configuration.
 /// When the `otlp` feature is enabled and `tracing.enabled` is true,
 /// an OpenTelemetry layer is added that exports spans via OTLP/gRPC.
-fn init_logging(logging: &config::LoggingConfig, _tracing_cfg: &config::TracingConfig, log_buffer: Arc<crate::dashboard::log_buffer::LogBuffer>) {
+fn init_logging(logging: &config::LoggingConfig, _tracing_cfg: &config::TracingConfig, log_buffer: Arc<crate::dashboard::collectors::log_buffer::LogBuffer>) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&logging.level));
 
-    let capture_layer = crate::dashboard::log_buffer::LogCaptureLayer::new(log_buffer);
+    let capture_layer = crate::dashboard::collectors::log_buffer::LogCaptureLayer::new(log_buffer);
 
     // Try to set up OpenTelemetry if feature is enabled
     #[cfg(feature = "otlp")]

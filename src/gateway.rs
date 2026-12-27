@@ -753,7 +753,7 @@ impl rmcp::ServerHandler for GatewayHandler {
                 .map_err(|e| -> ErrorData { e.into() })?;
 
             // Per-tool authorization policy check
-            if let (Some(ref engine), Some(ref u)) = (&self.policy_engine, &user) {
+            if let (Some(engine), Some(u)) = (&self.policy_engine, &user) {
                 engine.check(u, &tool_name).map_err(|e| -> ErrorData { e.into() })?;
             }
 

@@ -351,22 +351,14 @@ fn default_log_format() -> String {
 pub struct DashboardConfig {
     #[serde(default = "default_dashboard_enabled")]
     pub enabled: bool,
-    /// Path to the built dashboard-ui dist directory.
-    #[serde(default = "default_dashboard_static_dir")]
-    pub static_dir: String,
 }
 
 impl Default for DashboardConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            static_dir: default_dashboard_static_dir(),
         }
     }
-}
-
-fn default_dashboard_static_dir() -> String {
-    "public".to_string()
 }
 
 fn default_dashboard_enabled() -> bool {
@@ -559,7 +551,8 @@ mod tests {
 
     #[test]
     fn test_expand_env_vars() {
-        std::env::set_var("TEST_VAR", "hello");
+        // SAFETY: no other test reads or writes TEST_VAR.
+        unsafe { std::env::set_var("TEST_VAR", "hello") };
         assert_eq!(expand_env_vars("${TEST_VAR}"), "hello");
         assert_eq!(expand_env_vars("prefix_${TEST_VAR}_suffix"), "prefix_hello_suffix");
         assert_eq!(expand_env_vars("no_vars_here"), "no_vars_here");

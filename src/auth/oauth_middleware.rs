@@ -8,13 +8,11 @@ use axum::response::{IntoResponse, Response};
 
 use super::AuthenticatedUser;
 use super::oauth_server::OAuthServer;
-use super::revocation::TokenBlacklist;
 
 /// Shared state for the auth middleware layer.
 #[derive(Clone)]
 pub struct AuthState {
     pub oauth_server: Arc<OAuthServer>,
-    pub token_blacklist: Arc<TokenBlacklist>,
 }
 
 /// Bearer token validation middleware for the OAuth proxy server.
@@ -36,12 +34,6 @@ pub async fn oauth_bearer_middleware(
             return unauthorized_response(&state.oauth_server.issuer);
         }
     };
-
-    // Check token blacklist before JWT validation
-    if state.token_blacklist.is_revoked(None, &token) {
-        tracing::warn!("Revoked token used");
-        return unauthorized_response(&state.oauth_server.issuer);
-    }
 
     match state.oauth_server.validate_jwt(&token) {
         Ok((subject, email, scopes, claims)) => {

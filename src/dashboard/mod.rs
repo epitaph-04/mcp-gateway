@@ -1,721 +1,190 @@
-pub mod metrics_ts;
-pub mod log_buffer;
-pub mod health_timeline;
+//! The dashboard: server-rendered Topcoat views mounted inside the gateway's
+//! axum router. There is no separate app or hand-written script file; browser
+//! state lives in Topcoat signals.
+//!
+//! Each tab is a shard that renders only while it is selected. Tabs that show
+//! changing data keep a `live!` region that the server re-emits over the
+//! runtime's WebSocket.
 
-use std::collections::HashMap;
-use std::path::Path;
+mod actions;
+pub mod collectors;
+mod config_editor;
+mod format;
+mod monitoring;
+mod overview;
+mod playground;
+mod session;
+mod tools;
+mod view_cache;
+
+pub use actions::DashboardState;
+
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::Duration;
 
-use axum::extract::{Path as AxumPath, State};
-use axum::response::IntoResponse;
-use axum::routing::{delete, get, post, put};
 use axum::Router;
-use axum::response::sse::{Event, KeepAlive, Sse};
-use futures::stream::{self, Stream};
-use serde::Deserialize;
-use tokio::sync::{broadcast, RwLock};
-use tokio_util::sync::CancellationToken;
-use tower_http::services::ServeDir;
+use axum::routing::any_service;
+use topcoat::Result;
+use topcoat::asset::{Asset, AssetBundle, RouterBuilderAssetExt, asset};
+use topcoat::context::{Cx, context};
+use topcoat::cookie::CookieLayer;
+use topcoat::router::tower::TowerService;
+use topcoat::router::{RouterBuilderDiscoverExt, page};
+use topcoat::runtime::{RuntimeLayer, connected, shard, signal};
+use topcoat::view::{View, emit, live, view};
 
-use crate::auth::oauth_server::OAuthServer;
-use crate::auth::revocation::TokenBlacklist;
-use crate::backend::BackendManager;
-use crate::config::{
-    BackendConfig, CircuitBreakerConfig, GatewayConfig, RouteConfig, TransportConfig,
-};
-use crate::discovery::index::ToolIndex;
-use crate::gateway::GatewayMetrics;
+const STYLES: Asset = asset!("./styles.css");
 
-use crate::middleware::audit_buffer::AuditBuffer;
-
-/// Shared state for dashboard handlers.
-#[derive(Clone)]
-pub struct DashboardState {
-    pub backend_manager: Arc<BackendManager>,
-    pub metrics: Arc<GatewayMetrics>,
-    pub audit_buffer: Arc<AuditBuffer>,
-    pub start_time: Instant,
-    pub config_path: String,
-    /// Broadcast channel: any sender fires to wake all SSE clients.
-    pub notify_tx: broadcast::Sender<()>,
-    /// Virtual routes (mutable for dashboard CRUD).
-    pub routes: Arc<RwLock<Vec<RouteConfig>>>,
-    /// Tracks whether routes have been modified since startup (requires restart).
-    pub routes_dirty: Arc<std::sync::atomic::AtomicBool>,
-    /// Cancellation token to trigger graceful shutdown (for restart).
-    pub cancel: CancellationToken,
-    /// Set to true when a restart (not just shutdown) is requested.
-    pub restart_requested: Arc<std::sync::atomic::AtomicBool>,
-    /// Token blacklist for revocation.
-    pub token_blacklist: Arc<TokenBlacklist>,
-    /// OAuth server for token validation in playground.
-    pub oauth_server: Option<Arc<OAuthServer>>,
-    /// Tool index for playground search.
-    pub tool_index: Option<Arc<ToolIndex>>,
-    /// Time-series metrics buffer for analytics.
-    pub time_series: Arc<metrics_ts::MetricsTimeSeries>,
-    /// Log buffer for log viewer.
-    pub log_buffer: Arc<log_buffer::LogBuffer>,
-    /// Health timeline for circuit breaker history.
-    pub health_timeline: Arc<health_timeline::HealthTimeline>,
-}
-
-/// Request body for adding a route.
-#[derive(Debug, Deserialize)]
-pub struct RouteRequest {
-    pub path: String,
-    pub backends: Vec<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-}
-
-/// Request body for adding or updating a backend.
-#[derive(Debug, Deserialize)]
-pub struct BackendRequest {
-    pub name: String,
-    pub transport: TransportRequest,
-    #[serde(default = "default_health_check_interval")]
-    pub health_check_interval_secs: u64,
-    #[serde(default)]
-    pub circuit_breaker: Option<CircuitBreakerRequest>,
-}
-
-fn default_health_check_interval() -> u64 {
-    30
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-pub enum TransportRequest {
-    Http { url: String },
-    Stdio {
-        command: String,
-        #[serde(default)]
-        args: Vec<String>,
-        #[serde(default)]
-        env: HashMap<String, String>,
-    },
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CircuitBreakerRequest {
-    pub failure_threshold: Option<u32>,
-    pub recovery_timeout_secs: Option<u64>,
-}
-
-impl BackendRequest {
-    fn into_config(self) -> BackendConfig {
-        let transport = match self.transport {
-            TransportRequest::Http { url } => TransportConfig::Http { url },
-            TransportRequest::Stdio { command, args, env } => {
-                TransportConfig::Stdio { command, args, env }
-            }
-        };
-        let circuit_breaker = match self.circuit_breaker {
-            Some(cb) => CircuitBreakerConfig {
-                failure_threshold: cb.failure_threshold.unwrap_or(5),
-                recovery_timeout_secs: cb.recovery_timeout_secs.unwrap_or(30),
-            },
-            None => CircuitBreakerConfig::default(),
-        };
-        BackendConfig {
-            name: self.name,
-            transport,
-            health_check_interval_secs: self.health_check_interval_secs,
-            circuit_breaker,
-            timeout_secs: 30,
-            retry: crate::config::RetryConfig::default(),
+/// The dashboard under `/dashboard`.
+pub fn router(state: DashboardState) -> Router {
+    let bundle = match AssetBundle::load() {
+        Ok(bundle) => bundle,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "Dashboard UI disabled: asset bundle not found. Run `topcoat asset bundle`."
+            );
+            return Router::new();
         }
-    }
-}
+    };
 
-/// Build the dashboard router with all routes.
-/// `static_dir` is the path to the built SolidJS dashboard assets (dashboard-ui/dist).
-pub fn router(state: DashboardState, static_dir: &str) -> Router {
-    let index_path = format!("{}/index.html", static_dir);
+    let ui = topcoat::router::Router::builder()
+        .discover()
+        .assets(bundle)
+        .with(state)
+        .with(Arc::new(session::Sessions::default()))
+        .layer(CookieLayer::new())
+        .layer(RuntimeLayer::new())
+        .build();
+    let ui = TowerService::new(ui);
 
     Router::new()
-        .route("/dashboard", get({
-            let path = index_path.clone();
-            move || serve_index(path.clone())
-        }))
-        .route("/dashboard/oauth/callback", get(|| async {
-            match tokio::fs::read_to_string("public/oauth-callback.html").await {
-                Ok(html) => axum::response::Html(html).into_response(),
-                Err(_) => (axum::http::StatusCode::NOT_FOUND, "Callback page not found").into_response(),
+        .route("/dashboard", any_service(ui.clone()))
+        .route("/dashboard/{*rest}", any_service(ui.clone()))
+        .route("/_topcoat/{*rest}", any_service(ui))
+}
+
+fn state(cx: &Cx) -> &DashboardState {
+    context(cx)
+}
+
+/// Wait until a live view has something new to show. Returns `false` when the
+/// gateway is shutting down and the view should stop.
+async fn next_tick(
+    cx: &Cx,
+    changed: &mut tokio::sync::broadcast::Receiver<()>,
+    every: Duration,
+) -> bool {
+    tokio::select! {
+        _ = state(cx).cancel.cancelled() => false,
+        _ = changed.recv() => true,
+        _ = tokio::time::sleep(every) => true,
+    }
+}
+
+const TABS: [(&str, &str); 8] = [
+    ("overview", "Overview"),
+    ("search", "Search"),
+    ("tools", "Tools"),
+    ("analytics", "Analytics"),
+    ("logs", "Logs"),
+    ("health", "Health"),
+    ("sessions", "Sessions"),
+    ("config", "Config"),
+];
+
+#[page("/dashboard")]
+async fn dashboard(cx: &Cx) -> Result<impl View> {
+    session::ensure(cx);
+
+    let tab = signal(cx, || "overview".to_owned());
+    let backend_modal = signal(cx, || false);
+    let route_modal = signal(cx, || false);
+    let restarting = signal(cx, || false);
+
+    Ok(view! {
+        <!DOCTYPE html>
+        <html lang="en">
+            <head>
+                <meta charset="UTF-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                <title>"MCP Gateway"</title>
+                <link rel="stylesheet" href=(STYLES)>
+                topcoat::runtime::script()
+            </head>
+            <body>
+                <div id="app" :hidden=$(restarting.get())>
+                    top_bar()
+                    <div class="tab-bar">
+                        for (id, label) in TABS {
+                            let id = id.to_owned();
+                            <button
+                                :class=$(if tab.get() == id { "tab-btn active" } else { "tab-btn" })
+                                @click=$(|_e| tab.set(id.to_owned()))
+                            >(label)</button>
+                        }
+                    </div>
+                    <div class="container">
+                        overview::overview_tab(
+                            active: $(tab.get() == "overview"),
+                            backend_modal: backend_modal.clone(),
+                            route_modal: route_modal.clone(),
+                            restarting: restarting.clone(),
+                        )
+                        playground::search_tab(active: $(tab.get() == "search"))
+                        tools::tools_tab(active: $(tab.get() == "tools"))
+                        monitoring::analytics_tab(active: $(tab.get() == "analytics"))
+                        monitoring::logs_tab(active: $(tab.get() == "logs"))
+                        monitoring::health_tab(active: $(tab.get() == "health"))
+                        monitoring::sessions_tab(active: $(tab.get() == "sessions"))
+                        config_editor::config_tab(active: $(tab.get() == "config"))
+                    </div>
+                    overview::add_backend_modal(open: &backend_modal)
+                    overview::add_route_modal(open: &route_modal)
+                </div>
+                // The wrapper carries `hidden`; an inline `display` would override it.
+                <div :hidden=$(!restarting.get())>
+                    <div style="display:flex;align-items:center;justify-content:center;height:100vh;color:#8892a4;font-family:sans-serif;">
+                        "Restarting\u{2026}"
+                    </div>
+                </div>
+            </body>
+        </html>
+    })
+}
+
+#[shard("/dashboard/_/top-bar")]
+async fn top_bar(cx: &Cx) -> Result<impl View> {
+    Ok(live! {
+        let mut changed = state(cx).notify_tx.subscribe();
+        loop {
+            let token = emit! {
+                <div class="topbar">
+                    <div class="topbar-left">
+                        <div class="logo-icon">
+                            <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                                <circle cx="8" cy="8" r="3" fill="white"></circle>
+                                <path d="M8 1v2M8 13v2M1 8h2M13 8h2" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.6"></path>
+                                <path d="M3.05 3.05l1.41 1.41M11.54 11.54l1.41 1.41M3.05 12.95l1.41-1.41M11.54 4.46l1.41-1.41" stroke="white" stroke-width="1.2" stroke-linecap="round" opacity="0.35"></path>
+                            </svg>
+                        </div>
+                        <div>
+                            <div class="topbar-title">"MCP Gateway"</div>
+                            <div class="topbar-subtitle">"Model Context Protocol"</div>
+                        </div>
+                    </div>
+                    <div class="topbar-right">
+                        <div class="live-badge">
+                            <span class="live-dot"></span>
+                            "Live"
+                        </div>
+                        <div class="uptime-pill">"Up " (format::uptime(state(cx).start_time.elapsed().as_secs()))</div>
+                    </div>
+                </div>
+            }?;
+            if !connected(cx) || !next_tick(cx, &mut changed, Duration::from_secs(15)).await {
+                break Ok(token);
             }
-        }))
-        .route("/api/stream", get(api_stream))
-        .route("/api/status", get(api_status))
-        .route("/api/audit", get(api_audit))
-        .route("/api/backends", get(api_backends))
-        .route("/api/backends", post(api_add_backend))
-        .route("/api/backends/{name}", put(api_update_backend))
-        .route("/api/backends/{name}", delete(api_delete_backend))
-        .route("/api/routes", get(api_routes))
-        .route("/api/routes", post(api_add_route))
-        .route("/api/routes/{*path}", delete(api_delete_route))
-        .route("/api/restart", post(api_restart))
-        .route("/api/tokens/revoke", post(api_revoke_token))
-        .route("/api/playground/search", post(api_playground_search))
-        .route("/api/playground/execute", post(api_playground_execute))
-        .route("/api/playground/tools", get(api_playground_tools))
-        .route("/api/analytics", get(api_analytics))
-        .route("/api/logs", get(api_logs))
-        .route("/api/health-timeline", get(api_health_timeline))
-        .route("/api/sessions", get(api_sessions))
-        .route("/api/config", get(api_config_get))
-        .route("/api/config", put(api_config_put))
-        .fallback_service(ServeDir::new(static_dir))
-        .with_state(state)
-}
-
-async fn serve_index(path: String) -> impl axum::response::IntoResponse {
-    match tokio::fs::read_to_string(&path).await {
-        Ok(html) => axum::response::Html(html).into_response(),
-        Err(_) => (
-            axum::http::StatusCode::NOT_FOUND,
-            "Dashboard not found. Run 'bun run build' in dashboard-ui/",
-        ).into_response(),
-    }
-}
-
-/// SSE endpoint: pushes a full status snapshot to the browser whenever
-/// something changes (backend CRUD, audit event) or every 15 s as a heartbeat.
-async fn api_stream(
-    State(state): State<DashboardState>,
-) -> Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>> {
-    let rx = state.notify_tx.subscribe();
-    let cancel = state.cancel.clone();
-
-    let s = stream::unfold(
-        (state, rx, cancel),
-        |(state, mut rx, cancel)| async move {
-            // Wait for a notification, a 15-second heartbeat, or cancellation.
-            let triggered = tokio::select! {
-                _ = rx.recv() => true,
-                _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => true,
-                _ = cancel.cancelled() => return None,
-            };
-
-            if !triggered {
-                return None;
-            }
-
-            let backends = state.backend_manager.backend_statuses().await;
-            let metrics = state.metrics.snapshot();
-            let audit_events = state.audit_buffer.recent(100);
-            let uptime_secs = state.start_time.elapsed().as_secs();
-
-            let routes_data = state.routes.read().await;
-            let routes: Vec<serde_json::Value> = routes_data.iter().map(|r| {
-                serde_json::json!({ "path": r.path, "backends": r.backends, "description": r.description })
-            }).collect();
-            let routes_dirty = state.routes_dirty.load(std::sync::atomic::Ordering::Relaxed);
-            drop(routes_data);
-
-            let data = serde_json::json!({
-                "total_backends": state.backend_manager.backend_count(),
-                "healthy_backends": state.backend_manager.healthy_count().await,
-                "metrics": metrics,
-                "backends": backends,
-                "routes": routes,
-                "routes_dirty": routes_dirty,
-                "uptime_secs": uptime_secs,
-                "audit": { "events": audit_events },
-            });
-
-            let event = Event::default()
-                .event("update")
-                .data(data.to_string());
-
-            Some((Ok(event), (state, rx, cancel)))
-        },
-    );
-
-    Sse::new(s).keep_alive(KeepAlive::default())
-}
-
-/// JSON API: full gateway status snapshot.
-async fn api_status(
-    State(state): State<DashboardState>,
-) -> axum::response::Json<serde_json::Value> {
-    let backends = state.backend_manager.backend_statuses().await;
-    let metrics = state.metrics.snapshot();
-    let uptime_secs = state.start_time.elapsed().as_secs();
-
-    let routes_data = state.routes.read().await;
-    let routes: Vec<serde_json::Value> = routes_data.iter().map(|r| {
-        serde_json::json!({ "path": r.path, "backends": r.backends, "description": r.description })
-    }).collect();
-    let routes_dirty = state.routes_dirty.load(std::sync::atomic::Ordering::Relaxed);
-
-    let audit_events = state.audit_buffer.recent(100);
-
-    axum::response::Json(serde_json::json!({
-        "total_backends": state.backend_manager.backend_count(),
-        "healthy_backends": state.backend_manager.healthy_count().await,
-        "metrics": metrics,
-        "backends": backends,
-        "routes": routes,
-        "routes_dirty": routes_dirty,
-        "uptime_secs": uptime_secs,
-        "audit": { "events": audit_events },
-    }))
-}
-
-/// JSON API: recent audit events.
-async fn api_audit(
-    State(state): State<DashboardState>,
-) -> axum::response::Json<serde_json::Value> {
-    let events = state.audit_buffer.recent(100);
-    axum::response::Json(serde_json::json!({
-        "events": events,
-    }))
-}
-
-/// JSON API: per-backend details.
-async fn api_backends(
-    State(state): State<DashboardState>,
-) -> axum::response::Json<serde_json::Value> {
-    let backends = state.backend_manager.backend_statuses().await;
-    axum::response::Json(serde_json::json!({
-        "backends": backends,
-    }))
-}
-
-/// POST /api/backends — add a new backend.
-async fn api_add_backend(
-    State(state): State<DashboardState>,
-    axum::Json(request): axum::Json<BackendRequest>,
-) -> axum::response::Result<axum::response::Json<serde_json::Value>> {
-    let config = request.into_config();
-    let name = config.name.clone();
-
-    state
-        .backend_manager
-        .add_backend(config)
-        .await
-        .map_err(|e| {
-            (
-                axum::http::StatusCode::BAD_REQUEST,
-                axum::Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
-
-    persist_config(&state).await.map_err(|e| {
-        (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({ "error": format!("Backend added but config save failed: {}", e) })),
-        )
-    })?;
-
-    let _ = state.notify_tx.send(());
-
-    Ok(axum::response::Json(serde_json::json!({
-        "status": "ok",
-        "message": format!("Backend '{}' added", name),
-    })))
-}
-
-/// PUT /api/backends/:name — update an existing backend.
-async fn api_update_backend(
-    State(state): State<DashboardState>,
-    AxumPath(name): AxumPath<String>,
-    axum::Json(mut request): axum::Json<BackendRequest>,
-) -> axum::response::Result<axum::response::Json<serde_json::Value>> {
-    // Override the request name with the URL path parameter
-    request.name = name.clone();
-    let config = request.into_config();
-
-    state
-        .backend_manager
-        .update_backend(config)
-        .await
-        .map_err(|e| {
-            (
-                axum::http::StatusCode::BAD_REQUEST,
-                axum::Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
-
-    persist_config(&state).await.map_err(|e| {
-        (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({ "error": format!("Backend updated but config save failed: {}", e) })),
-        )
-    })?;
-
-    let _ = state.notify_tx.send(());
-
-    Ok(axum::response::Json(serde_json::json!({
-        "status": "ok",
-        "message": format!("Backend '{}' updated", name),
-    })))
-}
-
-/// DELETE /api/backends/:name — remove a backend.
-async fn api_delete_backend(
-    State(state): State<DashboardState>,
-    AxumPath(name): AxumPath<String>,
-) -> axum::response::Result<axum::response::Json<serde_json::Value>> {
-    state
-        .backend_manager
-        .remove_backend(&name)
-        .await
-        .map_err(|e| {
-            (
-                axum::http::StatusCode::NOT_FOUND,
-                axum::Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
-
-    persist_config(&state).await.map_err(|e| {
-        (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({ "error": format!("Backend removed but config save failed: {}", e) })),
-        )
-    })?;
-
-    let _ = state.notify_tx.send(());
-
-    Ok(axum::response::Json(serde_json::json!({
-        "status": "ok",
-        "message": format!("Backend '{}' removed", name),
-    })))
-}
-
-/// JSON API: virtual routes configuration.
-async fn api_routes(
-    State(state): State<DashboardState>,
-) -> axum::response::Json<serde_json::Value> {
-    let routes_data = state.routes.read().await;
-    let routes: Vec<serde_json::Value> = routes_data.iter().map(|r| {
-        serde_json::json!({ "path": r.path, "backends": r.backends, "description": r.description })
-    }).collect();
-    let routes_dirty = state.routes_dirty.load(std::sync::atomic::Ordering::Relaxed);
-    axum::response::Json(serde_json::json!({ "routes": routes, "routes_dirty": routes_dirty }))
-}
-
-/// POST /api/routes — add a new virtual route.
-async fn api_add_route(
-    State(state): State<DashboardState>,
-    axum::Json(request): axum::Json<RouteRequest>,
-) -> axum::response::Result<axum::response::Json<serde_json::Value>> {
-    if request.path.is_empty() || !request.path.starts_with('/') {
-        return Err((axum::http::StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({ "error": "Path must start with '/'" }))).into());
-    }
-    if request.backends.is_empty() {
-        return Err((axum::http::StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({ "error": "At least one backend is required" }))).into());
-    }
-
-    let route = RouteConfig {
-        path: request.path.clone(),
-        backends: request.backends,
-        description: request.description,
-        tool_mode: None,
-    };
-
-    {
-        let mut routes = state.routes.write().await;
-        if routes.iter().any(|r| r.path == route.path) {
-            return Err((axum::http::StatusCode::CONFLICT,
-                axum::Json(serde_json::json!({ "error": format!("Route '{}' already exists", route.path) }))).into());
         }
-        routes.push(route);
-    }
-
-    state.routes_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
-
-    persist_config(&state).await.map_err(|e| {
-        (axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({ "error": format!("Route added but config save failed: {}", e) })))
-    })?;
-
-    let _ = state.notify_tx.send(());
-
-    Ok(axum::response::Json(serde_json::json!({
-        "status": "ok",
-        "message": format!("Route '{}' added (restart required to activate)", request.path),
-    })))
-}
-
-/// DELETE /api/routes/:path — remove a virtual route.
-async fn api_delete_route(
-    State(state): State<DashboardState>,
-    AxumPath(path): AxumPath<String>,
-) -> axum::response::Result<axum::response::Json<serde_json::Value>> {
-    let route_path = format!("/{}", path);
-    {
-        let mut routes = state.routes.write().await;
-        let before = routes.len();
-        routes.retain(|r| r.path != route_path);
-        if routes.len() == before {
-            return Err((axum::http::StatusCode::NOT_FOUND,
-                axum::Json(serde_json::json!({ "error": format!("Route '{}' not found", route_path) }))).into());
-        }
-    }
-
-    state.routes_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
-
-    persist_config(&state).await.map_err(|e| {
-        (axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({ "error": format!("Route removed but config save failed: {}", e) })))
-    })?;
-
-    let _ = state.notify_tx.send(());
-
-    Ok(axum::response::Json(serde_json::json!({
-        "status": "ok",
-        "message": format!("Route '{}' removed (restart required to deactivate)", route_path),
-    })))
-}
-
-/// POST /api/restart — gracefully restart the gateway.
-async fn api_restart(
-    State(state): State<DashboardState>,
-) -> axum::response::Json<serde_json::Value> {
-    tracing::info!("Restart requested via dashboard");
-    state.restart_requested.store(true, std::sync::atomic::Ordering::SeqCst);
-
-    let cancel = state.cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        cancel.cancel();
-    });
-
-    axum::response::Json(serde_json::json!({
-        "status": "ok",
-        "message": "Gateway is restarting...",
-    }))
-}
-
-/// POST /api/tokens/revoke — revoke a token.
-async fn api_revoke_token(
-    State(state): State<DashboardState>,
-    axum::Json(body): axum::Json<serde_json::Value>,
-) -> axum::response::Json<serde_json::Value> {
-    let token_id = body
-        .get("token")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-
-    if token_id.is_empty() {
-        return axum::response::Json(serde_json::json!({
-            "status": "error",
-            "message": "Missing 'token' field",
-        }));
-    }
-
-    state.token_blacklist.revoke_by_token(token_id);
-    tracing::info!("Token revoked via dashboard API");
-
-    axum::response::Json(serde_json::json!({
-        "status": "ok",
-        "message": "Token revoked",
-        "blacklist_size": state.token_blacklist.len(),
-    }))
-}
-
-/// Persist the current backend and route configurations to the config YAML file.
-async fn persist_config(state: &DashboardState) -> anyhow::Result<()> {
-    let path = Path::new(&state.config_path);
-    let mut config: GatewayConfig = crate::config::load_config(path)?;
-    config.backends = state.backend_manager.get_configs();
-    config.routes = state.routes.read().await.clone();
-    crate::config::save_config(path, &config)?;
-    Ok(())
-}
-
-// ── Playground endpoints ──
-
-#[derive(Debug, Deserialize)]
-struct PlaygroundSearchRequest {
-    query: String,
-    limit: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PlaygroundExecuteRequest {
-    name: String,
-    arguments: Option<serde_json::Map<String, serde_json::Value>>,
-}
-
-fn extract_bearer(headers: &axum::http::HeaderMap) -> Option<String> {
-    headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .map(|t| t.to_string())
-}
-
-async fn api_playground_search(
-    State(state): State<DashboardState>,
-    headers: axum::http::HeaderMap,
-    axum::Json(req): axum::Json<PlaygroundSearchRequest>,
-) -> axum::response::Response {
-    let token = match extract_bearer(&headers) {
-        Some(t) => t,
-        None => return (axum::http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error": "unauthorized"}))).into_response(),
-    };
-
-    let user = match state.oauth_server.as_ref().and_then(|s| s.validate_jwt(&token).ok()) {
-        Some((sub, _email, _scopes, _claims)) => sub,
-        None => return (axum::http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error": "invalid token"}))).into_response(),
-    };
-
-    let index = match state.tool_index.as_ref() {
-        Some(i) => i,
-        None => return (axum::http::StatusCode::SERVICE_UNAVAILABLE, axum::Json(serde_json::json!({"error": "tool index not available"}))).into_response(),
-    };
-
-    let start = std::time::Instant::now();
-
-    if !index.has_valid_cache(&user) {
-        if let Ok(tools) = state.backend_manager.list_tools_filtered(Some(&token), None).await {
-            let _ = index.rebuild_user(&user, tools).await;
-        }
-    }
-
-    match index.search(&user, &req.query, req.limit, None).await {
-        Ok(results) => {
-            let elapsed_ms = start.elapsed().as_millis() as u64;
-            axum::Json(serde_json::json!({"results": results, "elapsed_ms": elapsed_ms})).into_response()
-        }
-        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({"error": e.to_string()}))).into_response(),
-    }
-}
-
-async fn api_playground_tools(
-    State(state): State<DashboardState>,
-    headers: axum::http::HeaderMap,
-) -> axum::response::Response {
-    let token = match extract_bearer(&headers) {
-        Some(t) => t,
-        None => return (axum::http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error": "unauthorized"}))).into_response(),
-    };
-
-    if state.oauth_server.as_ref().and_then(|s| s.validate_jwt(&token).ok()).is_none() {
-        return (axum::http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error": "invalid token"}))).into_response();
-    }
-
-    match state.backend_manager.list_tools_filtered(Some(&token), None).await {
-        Ok(tools) => {
-            let mut grouped: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
-            for tool in &tools {
-                let name = tool.name.as_ref();
-                let (backend, tool_name) = name.split_once("__").unwrap_or(("unknown", name));
-                grouped.entry(backend.to_string()).or_default().push(serde_json::json!({
-                    "name": name,
-                    "short_name": tool_name,
-                    "description": tool.description.as_deref().unwrap_or(""),
-                    "input_schema": serde_json::to_value(&*tool.input_schema).unwrap_or_default(),
-                }));
-            }
-            let backends: Vec<serde_json::Value> = grouped.into_iter()
-                .map(|(name, tools)| serde_json::json!({"name": name, "tool_count": tools.len(), "tools": tools}))
-                .collect();
-            axum::Json(serde_json::json!({"backends": backends})).into_response()
-        }
-        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({"error": e.to_string()}))).into_response(),
-    }
-}
-
-async fn api_playground_execute(
-    State(state): State<DashboardState>,
-    headers: axum::http::HeaderMap,
-    axum::Json(req): axum::Json<PlaygroundExecuteRequest>,
-) -> axum::response::Response {
-    let token = match extract_bearer(&headers) {
-        Some(t) => t,
-        None => return (axum::http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error": "unauthorized"}))).into_response(),
-    };
-
-    if state.oauth_server.as_ref().and_then(|s| s.validate_jwt(&token).ok()).is_none() {
-        return (axum::http::StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"error": "invalid token"}))).into_response();
-    }
-
-    let start = std::time::Instant::now();
-    match state.backend_manager.call_tool(&req.name, req.arguments, Some(&token)).await {
-        Ok(result) => {
-            let elapsed_ms = start.elapsed().as_millis() as u64;
-            let content = serde_json::to_value(&result).unwrap_or_default();
-            axum::Json(serde_json::json!({"result": content, "elapsed_ms": elapsed_ms})).into_response()
-        }
-        Err(e) => {
-            let elapsed_ms = start.elapsed().as_millis() as u64;
-            (axum::http::StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({"error": e.to_string(), "elapsed_ms": elapsed_ms}))).into_response()
-        }
-    }
-}
-
-async fn api_analytics(
-    State(state): State<DashboardState>,
-) -> axum::Json<serde_json::Value> {
-    axum::Json(serde_json::json!({
-        "series": state.time_series.get_all()
-    }))
-}
-
-async fn api_logs(
-    State(state): State<DashboardState>,
-) -> axum::Json<serde_json::Value> {
-    axum::Json(serde_json::json!({
-        "entries": state.log_buffer.get_all()
-    }))
-}
-
-async fn api_health_timeline(
-    State(state): State<DashboardState>,
-) -> axum::Json<serde_json::Value> {
-    axum::Json(serde_json::json!({
-        "events": state.health_timeline.get_all(),
-        "current": state.health_timeline.get_current_states(),
-    }))
-}
-
-async fn api_sessions(
-    State(state): State<DashboardState>,
-) -> axum::Json<serde_json::Value> {
-    let clients: Vec<serde_json::Value> = state.oauth_server.as_ref()
-        .map(|s| s.list_clients().into_iter().map(|(id, name)| serde_json::json!({"client_id": id, "client_name": name})).collect())
-        .unwrap_or_default();
-
-    let caches: Vec<serde_json::Value> = state.tool_index.as_ref()
-        .map(|idx| idx.list_caches().into_iter().map(|(user, count, age)| serde_json::json!({"user": user, "tool_count": count, "age_secs": age})).collect())
-        .unwrap_or_default();
-
-    axum::Json(serde_json::json!({
-        "oauth_clients": clients,
-        "index_caches": caches,
-    }))
-}
-
-async fn api_config_get(
-    State(state): State<DashboardState>,
-) -> axum::response::Response {
-    match tokio::fs::read_to_string(&state.config_path).await {
-        Ok(content) => (axum::http::StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "text/yaml")], content).into_response(),
-        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({"error": e.to_string()}))).into_response(),
-    }
-}
-
-async fn api_config_put(
-    State(state): State<DashboardState>,
-    body: String,
-) -> axum::response::Response {
-    // Validate YAML parses as a valid config
-    if let Err(e) = serde_yaml::from_str::<GatewayConfig>(&body) {
-        return (axum::http::StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({"error": format!("Invalid config: {}", e)}))).into_response();
-    }
-
-    // Write to disk (config watcher will pick up changes)
-    if let Err(e) = tokio::fs::write(&state.config_path, &body).await {
-        return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({"error": e.to_string()}))).into_response();
-    }
-
-    axum::Json(serde_json::json!({"status": "ok", "message": "Config saved. File watcher will apply changes."})).into_response()
+    })
 }
