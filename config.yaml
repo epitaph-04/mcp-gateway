@@ -9,9 +9,9 @@ oauth_server:
   enabled: true
   issuer: http://mcp-gateway:8051
   upstream:
-    discovery_url: https://login.apps.nielsen.com/oauth2/aus31vybzdtuWsic7357/.well-known/openid-configuration
-    client_id: 0oa1s25vsj3snsLaY358
-    client_secret: eCdI2SMXGDC8ksXwVz5BI7DCaamrdhW6aCK8de4475AFGtjKO3YuL6PIhG1GUJ_n
+    discovery_url: ""
+    client_id: ""
+    client_secret: ""
     scopes:
     - openid
     - profile
